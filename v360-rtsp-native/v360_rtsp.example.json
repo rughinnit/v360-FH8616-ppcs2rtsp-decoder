@@ -1,0 +1,12 @@
+{
+  "camera_ip": "192.168.1.50",
+  "camera_port": 32108,
+  "password": "YOUR_CAMERA_DEVICE_PASSWORD",
+  "did": "CFEO-DDDDDD-XXXXX",
+  "resolution": 1,
+  "host": "0.0.0.0",
+  "port": 8554,
+  "path": "/v360",
+  "http_port": 8080,
+  "audio": true
+}

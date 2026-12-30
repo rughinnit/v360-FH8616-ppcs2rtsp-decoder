@@ -1,7 +1,7 @@
 /// PPCS session: handles the UDP transport, connection handshake,
 /// DRW reliable delivery, and channel multiplexing.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,12 @@ async fn handshake(
     let search_pkt = build_lan_search();
     socket.send_to(&search_pkt, target).await?;
     if target.port() == PPCS_PORT {
+        if let IpAddr::V4(ip) = local_addr.ip() {
+            let o = ip.octets();
+            if let Ok(subnet_bcast) = format!("{}.{}.{}.255:{}", o[0], o[1], o[2], PPCS_PORT).parse::<SocketAddr>() {
+                let _ = socket.send_to(&search_pkt, subnet_bcast).await;
+            }
+        }
         let bcast: SocketAddr = "255.255.255.255:32108".parse()?;
         let _ = socket.send_to(&search_pkt, bcast).await;
     }
@@ -169,6 +175,13 @@ async fn handshake(
     Ok(peer_addr)
 }
 
+fn local_ip_for_remote(remote: IpAddr) -> Result<IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    probe.connect((remote, 80))?;
+    let ip = probe.local_addr()?.ip();
+    Ok(ip)
+}
+
 impl Session {
     pub async fn connect_lan(did: &str, key: &[u8]) -> Result<Self> {
         info!("LAN discovery for DID: {}", did);
@@ -182,7 +195,10 @@ impl Session {
 
     pub async fn connect_direct(addr: SocketAddr, did: &str, key: &[u8]) -> Result<Self> {
         info!("Direct connect to {} (DID: {})", addr, did);
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        // Windows needs the socket bound to the LAN interface address, not
+        // 0.0.0.0, or the camera's PunchPkt never reaches the application.
+        let local_ip = local_ip_for_remote(addr.ip())?;
+        let socket = UdpSocket::bind((local_ip, 0)).await?;
         socket.set_broadcast(true)?;
         info!("Bound to {}", socket.local_addr()?);
         let peer_addr = handshake(&socket, addr, did, key).await?;
