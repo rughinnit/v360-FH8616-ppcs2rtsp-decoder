@@ -32,7 +32,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run native server tests
-        run: cargo test -p v360-rtsp-native
+        run: cargo test -p ppcs -p v360-rtsp-native
 
       - name: Build native server
         run: cargo build --release -p v360-rtsp-native
@@ -84,10 +84,13 @@ jobs:
           Includes:
           - Windows and Linux v360_rtsp_native binaries with SHA-256 checksums
           - RTSP H.264 pass-through and G.711A audio over TCP and UDP
-          - HTTP API: status, PTZ, video mode, LED, IR/white-light modes, warning LED
+          - ONVIF Device/Media/PTZ/Imaging services plus WS-Discovery on UDP 3702
+          - HTTP API: status, PTZ, video mode, LED, IR/white-light modes, warning LED, full feature set
+          - Full V360 Pro 7.3.0 light feature map and PPCS controls: double-light modes, white-light schedule, road-lamp highlight/lowlight/schedule, pet LED, warning LED
+          - ONVIF auxiliary commands and v360 imaging extension for IR, white light, LED, pet LED, and schedules
           - Raw H.264 dump and QR password decoder
 
-          Verified live on Windows against a V360 Pro / FH8616-family camera: 1280x720 H.264 at 15 fps plus 8 kHz G.711A audio, HTTP status, video flip/normal, and IR/color/AI light-mode switching with result=0 and visual snapshot checks. LED and warning-LED commands timed out on the test camera, so those IOCTRLs are not supported by that unit. PTZ commands were verified at the command/API layer; the test camera's pan/tilt motor was disconnected." > release.log 2>&1; then
+          Verified live on Windows against a V360 Pro / FH8616-family camera: 1280x720 H.264 at 15 fps plus 8 kHz G.711A audio, HTTP status, video flip/normal, and IR/color/AI light-mode switching with result=0 and visual snapshot checks. ONVIF Device, Media, PTZ, and Imaging services were validated with raw SOAP and onvif-zeep: profiles and stream URI, PTZ continuous/stop/home/status, imaging IrCutFilter OFF/ON/AUTO mapping, auxiliary WhiteLight/IRLamp commands, and WS-Discovery ProbeMatches. The test camera answered only double-light commands; LED, warning-LED, white-light schedule, pet LED, and road-lamp GETs timed out, so those features are implemented but not supported by that unit. PTZ motor motion is unverified because the test camera's pan/tilt motor was disconnected." > release.log 2>&1; then
             cat release.log
             echo "::error title=Release failed::$(tail -n 3 release.log | tr '\n' ' ')"
             {

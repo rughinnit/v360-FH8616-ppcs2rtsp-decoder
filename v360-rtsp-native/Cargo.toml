@@ -1,8 +1,8 @@
 [package]
 name = "v360-rtsp-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "PC-only LAN PPCS to RTSP bridge for V360 Pro / CloudBirds cameras, without GStreamer"
+description = "PC-only LAN PPCS to RTSP/ONVIF bridge for V360 Pro / CloudBirds cameras, without GStreamer"
 
 [dependencies]
 ppcs = { path = "../ppcs" }
@@ -10,8 +10,10 @@ aes = "0.8"
 anyhow = "1"
 base64 = "0.22"
 byteorder = "1"
+roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 
 [[bin]]

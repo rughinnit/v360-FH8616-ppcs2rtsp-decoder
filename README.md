@@ -10,10 +10,12 @@
 > > enough for my specific camera setup. That said, contributions and pull requests
 > > are very welcome.
 >
-> This fork adds a standalone native Rust RTSP server that does not require
+> This fork adds a standalone native Rust RTSP/ONVIF server that does not require
 > GStreamer, brings the upstream HTTP/PTZ/dump/password features into that native
-> binary, includes LED/IR/white-light controls derived from V360 Pro 7.3.0, and
-> includes a Windows LAN fix in the shared `ppcs` crate.
+> binary, exposes ONVIF Device/Media/PTZ/Imaging services and WS-Discovery, maps
+> the full V360 Pro 7.3.0 LED/IR/white-light feature set (double-light modes,
+> timed schedule, road lamp, pet LED, warning LED) to PPCS, and includes a
+> Windows LAN fix in the shared `ppcs` crate.
 
 PPCS P2P camera proxy - converts proprietary Chinese IP camera streams to standard
 RTSP. Built by reverse-engineering the PPCS (CS2 Network) P2P protocol used by
@@ -34,9 +36,17 @@ The upstream project has two crates: `ppcs` (protocol) and `ppcs-proxy`
   - RTSP over TCP interleaved and UDP.
   - HTTP API: `/api/status`, `/api/ptz/move`, `/api/ptz/stop`,
     `/api/ptz/home`, `/api/ptz/goto`, `/api/video/mode`, `/api/led`,
-    `/api/light`, `/api/warn-led`.
-  - IR / color / AI / off light-mode control (double-light mode command) and
-    LED/warning-LED commands from the V360 Pro APK.
+    `/api/light`, `/api/warn-led`, `/api/white-light/schedule`,
+    `/api/pet-led`, `/api/road-lamp/highlight`, `/api/road-lamp/lowlight`,
+    `/api/road-lamp/schedule`.
+  - ONVIF server: Device, Media, PTZ, and Imaging services plus WS-Discovery
+    (UDP `3702`); H.264/G.711A profile and `GetStreamUri`, PTZ continuous/stop/
+    home/goto, Imaging `IrCutFilter`/`Brightness`, auxiliary commands
+    (`tt:IRLamp`, `tt:LED`, `WhiteLight`, `PetLed`, `WhiteLightSchedule`), and
+    a `v360` imaging extension for raw double-light state and schedules.
+  - Full V360 Pro 7.3.0 light feature map and PPCS controls: double-light
+    modes, timed white-light schedule, road-lamp highlight/lowlight/schedule,
+    pet LED, LED state, and warning LED.
   - `dump` subcommand for raw H.264 output with optional duration limit.
   - `password` subcommand for V360 Pro QR share-code decoding.
   - Upstream-style CLI aliases and subcommands plus JSON config support.
@@ -67,11 +77,12 @@ v360-rtsp-native (binary crate, this fork)
   - IOCTRL login and live start
   - 32-byte AV frame parser (H.264 + G.711A)
   - H.264 RTP packetization + RTSP server
-  - HTTP API (status, PTZ, video mode, LED/light modes)
+  - HTTP API (status, PTZ, video mode, full light controls)
+  - ONVIF server (Device, Media, PTZ, Imaging) + WS-Discovery
   - raw dump and QR password decoder
   |
   v
-RTSP clients (VLC, ffplay, ffmpeg, NVR, Home Assistant)
+RTSP clients and ONVIF clients (VLC, ffmpeg, NVR, Home Assistant, ONVIF Device Manager)
 ```
 
 Original upstream path, still available:
@@ -234,8 +245,14 @@ Example output:
 [v360] open on this PC: rtsp://127.0.0.1:8554/v360
 [v360] open on the LAN: rtsp://192.168.1.101:8554/v360
 [v360] HTTP API server at http://0.0.0.0:8080/api/status
+[v360] camera light features: double-light=true, led=false, white-light-schedule=false, pet-led=false, road-lamp=false
+[v360] ONVIF server at http://192.168.1.101:8000/onvif/device_service
 [v360] streaming. Press Ctrl+C to stop.
 ```
+
+The ONVIF server runs a non-mutating camera capability probe before binding its
+HTTP listener; unsupported light feature probes time out after 3 seconds. RTSP
+and the HTTP API are available immediately.
 
 Connect a player:
 
@@ -266,6 +283,8 @@ Native options:
 | `--port` | `8554` | RTSP server port |
 | `--path` | `/v360` | RTSP mount path |
 | `--http-port` | `8080` | HTTP API port (`0` disables) |
+| `--onvif-port` | `8000` | ONVIF HTTP and WS-Discovery port (`0` disables) |
+| `--onvif-ip` | detected LAN IP | Advertised ONVIF/WS-Discovery IP |
 | `-o`, `--output` | `output.h264` | Dump output file |
 | `-t`, `--duration` | `0` | Dump duration in seconds (`0` = unlimited) |
 | `--no-audio` | off | Serve video only (no G.711A track) |
@@ -275,7 +294,7 @@ Native options:
 Subcommands:
 
 ```text
-v360_rtsp_native rtsp [options]          start RTSP + HTTP server (default)
+v360_rtsp_native rtsp [options]          start RTSP + HTTP + ONVIF server (default)
 v360_rtsp_native dump [options]          dump raw H.264 to a file
 v360_rtsp_native password <qr-base64>    decode V360 Pro QR share code
 ```
@@ -293,6 +312,7 @@ Config example (`v360_rtsp.json`):
   "port": 8554,
   "path": "/v360",
   "http_port": 8080,
+  "onvif_port": 8000,
   "audio": true
 }
 ```
@@ -305,13 +325,117 @@ Network notes:
 - Outbound UDP `32108` to the camera; the camera replies from an ephemeral UDP
   port, and the session continues on that port.
 - RTSP listens on TCP `8554`; RTSP-over-UDP clients receive RTP on UDP ports they
-  choose. HTTP API listens on TCP `8080` by default.
+  choose. HTTP API listens on TCP `8080` by default. ONVIF listens on TCP `8000`
+  and WS-Discovery on UDP `3702` (multicast `239.255.255.250`) by default.
 - Allow the binary through the firewall on private/LAN networks.
-- The native RTSP server has no authentication. Do not expose port 8554 or the
-  HTTP API to the internet. Use `--host 127.0.0.1` for RTSP and keep the HTTP API
-  on a trusted LAN.
+- The native RTSP, HTTP API, and ONVIF servers have no authentication. Do not
+  expose ports 8554, 8080, 8000, or 3702 to the internet. Use `--host 127.0.0.1`
+  for RTSP and keep the HTTP/ONVIF API on a trusted LAN.
 - A new RTSP client starts on the next IDR keyframe; the camera GOP is about
   3 seconds.
+
+## ONVIF server (native server)
+
+The native binary also runs an ONVIF server on TCP `8000` (configurable with
+`--onvif-port`, disabled with `0`) and answers WS-Discovery probes on UDP `3702`.
+It does not require the camera to run ONVIF; the server translates ONVIF
+requests into PPCS camera commands.
+
+Service endpoints advertised through `GetCapabilities` and `GetServices`:
+
+| Service | Endpoint | Operations implemented |
+|---|---|---|
+| Device | `http://<PC-IP>:8000/onvif/device_service` | `GetDeviceInformation`, `GetSystemDateAndTime`, `GetCapabilities`, `GetServices`, `GetServiceCapabilities`, `GetScopes`, `GetHostname`, `GetEndpointReference`, `GetUsers`, `SendAuxiliaryCommand` |
+| Media | `http://<PC-IP>:8000/onvif/media_service` | `GetServiceCapabilities`, `GetProfiles`, `GetProfile`, `GetVideoSources`, `GetVideoSourceConfigurations`, `GetVideoEncoderConfigurations`, `GetVideoEncoderConfigurationOptions`, compatible config getters, audio config getters, `GetStreamUri` |
+| PTZ | `http://<PC-IP>:8000/onvif/ptz_service` | `GetServiceCapabilities`, `GetNodes`, `GetNode`, `GetConfigurations`, `GetConfiguration`, `GetConfigurationOptions`, `ContinuousMove`, `RelativeMove`, `AbsoluteMove`, `Stop`, `GotoHomePosition`, `GetStatus`, `GetPresets`, `SendAuxiliaryCommand` |
+| Imaging | `http://<PC-IP>:8000/onvif/imaging_service` | `GetServiceCapabilities`, `GetImagingSettings`, `SetImagingSettings`, `GetOptions`, `GetMoveOptions`, `Stop` |
+
+WS-Discovery replies to `Probe` for `dn:NetworkVideoTransmitter` with a
+`ProbeMatch` carrying `XAddrs` (`http://<advertised-IP>:<onvif-port>/onvif/device_service`),
+ONVIF scopes, and matching `RelatesTo`. Use `--onvif-ip` if the PC has multiple
+interfaces and the detected camera-facing IP is not the one clients should use.
+
+The server has no ONVIF authentication and ignores WS-Security headers; run it
+only on a trusted LAN, like the HTTP API and RTSP server.
+
+### ONVIF media and PTZ
+
+- One fixed profile: token `profile_main`, H.264 at the camera resolution
+  (1280x720 on the test unit), audio as G.711A when audio is enabled.
+- `GetStreamUri` returns `rtsp://<host>:<rtsp-port><rtsp-path>` using the request
+  Host header or the advertised IP. Snapshot URI, OSD, recording, events, and
+  analytics are not implemented (`GetSnapshotUri` returns an ONVIF fault).
+- PTZ `ContinuousMove` maps positive pan `x` to right and positive tilt `y` to
+  up; speed is scaled to the camera's 1-8 range. `Stop` and `GotoHomePosition`
+  map directly; `GetStatus` reports `MOVING`/`IDLE`. `RelativeMove` sends a timed
+  movement pulse; `AbsoluteMove` maps normalized `[-1, 1]` pan/tilt to signed
+  camera pan/tilt coordinates (best effort; the test unit's motor is
+  disconnected). Presets and zoom are not supported.
+
+### ONVIF light control mapping
+
+Standard ONVIF Imaging maps to the camera's double-light command:
+
+| ONVIF | Camera double-light mode | V360 Pro UI meaning |
+|---|---:|---|
+| `IrCutFilter=OFF` | `1` | black-and-white / IR |
+| `IrCutFilter=ON` | `2` | all-color / white light |
+| `IrCutFilter=AUTO` | `3` | AI / smart auto |
+| `Brightness` 0-100 | `brightness` byte | double-light brightness (used by modes 2/20/21) |
+
+`GetOptions` advertises `IrCutFilterModes` `ON`, `OFF`, `AUTO`, `Brightness`
+range `0..100`, and a vendor extension with the raw modes `1 2 3 4 5 20 21 22`.
+The response also includes a vendor extension namespace
+`http://v360.local/onvif/light` under `ImagingSettings/Extension`:
+
+```xml
+<tt:Extension>
+  <v360:LightControl>
+    <v360:Mode>3</v360:Mode>
+    <v360:ModeName>ai_smart_light</v360:ModeName>
+    <v360:EnDimLight>0</v360:EnDimLight>
+    <v360:SupportDimLight>false</v360:SupportDimLight>
+    <v360:DimLightOpen>false</v360:DimLightOpen>
+    <v360:Brightness>0</v360:Brightness>
+    <v360:WhiteLightSchedule enabled="false">...</v360:WhiteLightSchedule>
+  </v360:LightControl>
+</tt:Extension>
+```
+
+`SetImagingSettings` accepts raw `<v360:Mode>` (`1..5` or `20..22`),
+`<v360:EnDimLight>` (0-255), `<v360:DimLightOpen>` (boolean), and, when the
+camera supports the white-light schedule, `<v360:WhiteLightSchedule enabled="true|false">BASE64</v360:WhiteLightSchedule>`.
+The schedule payload is standard base64 of the 84-byte schedule: 7 days, 12
+packed bytes per day, low nibble = even hour, high nibble = odd hour, each
+nibble a 4-bit mask for 15-minute slots (`bit0` = `:00-:15` ... `bit3` =
+`:45-:00`).
+
+Auxiliary commands are exposed through Device `GetServiceCapabilities` and PTZ
+`GetNodes`, and accepted by both services' `SendAuxiliaryCommand`. Only commands
+whose camera GET probe succeeds at startup are advertised:
+
+| Auxiliary command | Action |
+|---|---|
+| `tt:IRLamp\|On` | double-light mode 1 (IR / black-and-white) |
+| `tt:IRLamp\|Off` | double-light mode 5 (close/off) |
+| `tt:IRLamp\|Auto` | double-light mode 3 (AI / smart) |
+| `WhiteLight\|On` | double-light mode 2 (all-color / white light) |
+| `WhiteLight\|Off` | double-light mode 5 (close/off) |
+| `WhiteLight\|Auto` | double-light mode 3 (AI / smart) |
+| `WhiteLightSchedule\|On` / `\|Off` | enable/disable the existing white-light schedule |
+| `tt:LED\|On` / `tt:LED\|Off` | `IOCTRL_SET_LED_STATE` (if LED GET succeeds) |
+| `PetLed\|On` / `PetLed\|Off` | `IOTYPE_USER_PET_LED` SET (if pet LED GET succeeds) |
+| `LightMode\|<n>` / `V360LightMode\|<n>` | raw double-light mode (accepted, not advertised) |
+
+At ONVIF startup the server concurrently sends non-mutating GET commands for
+double-light, LED, pet LED, warning LED, white-light schedule, and road-lamp
+highlight/lowlight/schedule. Unsupported branches time out in 3 seconds; the
+results control which auxiliary commands are advertised. On the test camera the
+probe reported `double-light=true`, `led=false`, `white-light-schedule=false`,
+`pet-led=false`, `road-lamp=false`, so only the six `tt:IRLamp`/`WhiteLight`
+commands are advertised. The LED, pet LED, schedule, and road-lamp camera
+commands are implemented by the server and HTTP API for firmware that supports
+them, but the test unit times them out.
 
 ## HTTP API (native server)
 
@@ -331,6 +455,16 @@ from `ppcs.sdk.cmd.CMD`:
 | GET | `/api/light` | IR/white-light state: `mode`, `mode_name`, `en_dim_light`, `support_dim_light`, `dim_light_open`, `brightness` |
 | POST | `/api/light` | `{"mode":"ir"}`, `{"mode":"color"}`, `{"mode":"smart"}`, `{"mode":"off"}`, etc. |
 | GET | `/api/warn-led` | warning LED state (`open_switch`, `secs`; camera must support the IOCTRL) |
+| GET | `/api/white-light/schedule` | timed white-light state: `enabled`, `weekdays` (7 x 24 hour masks) |
+| POST | `/api/white-light/schedule` | `{"enabled":true,"weekdays":[[...24 masks...] x7]}` |
+| GET | `/api/pet-led` | pet LED state (`state`, `on`) |
+| POST | `/api/pet-led` | `{"on":true}` or `{"state":1}` |
+| GET | `/api/road-lamp/highlight` | high-light mode (`0` off, `1` pass/motion, `2` always) and `brightness` |
+| POST | `/api/road-lamp/highlight` | `{"mode":0..2 or "off"/"pass"/"always","brightness":0..100}` |
+| GET | `/api/road-lamp/lowlight` | low-light mode and `brightness` |
+| POST | `/api/road-lamp/lowlight` | `{"brightness":0..100}` (mode defaults to 2) |
+| GET | `/api/road-lamp/schedule` | road-lamp timed schedule (`enabled`, `weekdays`) |
+| POST | `/api/road-lamp/schedule` | `{"weekdays":[[...24 masks...] x7]}` (whole-hour masks 0 or 15) |
 
 PTZ directions: `up`, `down`, `left`, `right`, `left_up`, `left_down`,
 `right_up`, `right_down`. Speed is clamped to 1-8. `duration_ms > 0` auto-stops
@@ -358,7 +492,9 @@ or one of the names below:
 
 Optional fields:
 
-- `brightness`: 0-100, defaults to current camera brightness (or 100 if current is 0)
+- `brightness`: 0-100; when omitted, keeps the current brightness if non-zero,
+  otherwise defaults to 100 for modes `2`, `20`, and `21` and 0 for the other
+  modes.
 - `en_dim_light`: raw byte 0-255; bit 7 advertises dim-light support and bit 0
   controls dim-light open, as decoded from the APK
 - `dim_light`: boolean convenience when the camera reports dim-light support
@@ -371,6 +507,26 @@ reply with `result` (0 = success); the endpoint also returns `mode` and
 `IOCTRL_SET_LED_STATE` (`0x050b`); `/api/warn-led` uses
 `IOTYPE_USER_IPCAM_GET_WARN_LED` (`0x8106`). Firmware may ignore these commands;
 a timeout returns HTTP 502.
+
+### White-light schedule, pet LED, and road lamp
+
+The schedule endpoints use 7 days (Sunday through Saturday) x 24 hours. Each
+hour is a 4-bit mask (`0..15`) for 15-minute slots: bit 0 = `:00-:15`, bit 1 =
+`:15-:30`, bit 2 = `:30-:45`, bit 3 = `:45-:00`. This matches the V360 Pro
+`Protection` list packing: 12 bytes per day, low nibble = even hour, high nibble
+= odd hour. The app's default timed white-light window is 20:00-06:00 every day
+(hours 20-23 and 0-5 set to `15`). Road-lamp schedules use the same JSON array
+shape but the app uses whole-hour masks (`0` or `15`) and derives the enable flag
+from any `15` value.
+
+`POST /api/white-light/schedule` sends `IOTYPE_USER_SET_WHITE_LIGHT_EN`
+(`0x81e6`); `GET` sends `IOTYPE_USER_GET_WHITE_LIGHT_EN` (`0x81e8`).
+`POST /api/road-lamp/schedule` sends `IOTYPE_USER_SET_ROAD_LAMP_TIME` (`0x81a2`);
+`GET` sends `IOTYPE_USER_GET_ROAD_LAMP_TIME` (`0x81a0`). Pet LED uses
+`0x819c`/`0x819e`; road-lamp highlight uses `0x81a4`/`0x81a6`; lowlight uses
+`0x81a8`/`0x81aa`. On the test camera all of these GETs timed out (see
+`docs/FINDINGS.md` for the per-command timeouts), so these endpoints return HTTP
+502 on that unit.
 
 Example status:
 
@@ -434,7 +590,7 @@ ffmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/v360 \
 - No decoding or re-encoding: CPU is spent on UDP/DRW handling and RTP packet
   framing only.
 - CLI defaults: port `8554`, path `/v360`, camera port `32108`, HTTP port `8080`,
-  resolution `1`.
+  ONVIF port `8000`, resolution `1`.
 
 ## Protocol notes
 
@@ -479,8 +635,10 @@ Additional findings from this fork are documented in
 Tested on Windows with Rust 1.101.0 (`x86_64-pc-windows-msvc`):
 
 - Build: `cargo build --release -p v360-rtsp-native` succeeds.
-- Unit tests: `cargo test -p v360-rtsp-native` passes 3 tests for light-state
-  parsing, light-mode names, and cancelled response-waiter cleanup.
+- Unit tests: `cargo test -p ppcs -p v360-rtsp-native` passes 12 tests (3
+  `ppcs` + 9 native) for crypto round-trips, light-state parsing, light-mode
+  names, schedule nibble packing, ONVIF light/PTZ/aux capability mapping, XSD
+  duration parsing, and cancelled response-waiter cleanup.
 - Live test against an FH8616-family / V360 Pro camera:
   - RTSP/TCP: ffmpeg exit 0, H.264 Main 1280x720 at 15 fps, PCMA 8000 Hz mono,
     30 frames over a 2-second run.
@@ -504,9 +662,27 @@ Tested on Windows with Rust 1.101.0 (`x86_64-pc-windows-msvc`):
     environment).
   - Restoring `mode=3` returned `result=0`; the snapshot returned to the original
     AI/IR view.
-  - `GET`/`POST /api/led` and `GET /api/warn-led` timed out waiting for responses
-    from this camera, so LED state and warning-LED control are not supported by
-    this unit.
+  - `GET`/`POST /api/led`, `GET /api/warn-led`, `GET /api/white-light/schedule`,
+    `GET /api/pet-led`, `GET /api/road-lamp/highlight`,
+    `GET /api/road-lamp/lowlight`, and `GET /api/road-lamp/schedule` timed out
+    waiting for responses from this camera, so those firmware features are not
+    supported by this unit.
+  - ONVIF server, verified with raw SOAP and `onvif-zeep`:
+    - WS-Discovery Probe match returned matching `RelatesTo` and
+      `XAddrs=http://192.168.1.101:8000/onvif/device_service`.
+    - Device, Media, PTZ, and Imaging service calls parsed successfully through
+      the bundled ONVIF WSDL; `GetProfiles` returned H.264/G.711A and
+      `GetStreamUri` returned the live RTSP URL.
+    - `SetImagingSettings` with `IrCutFilter=OFF`, `ON`, and `AUTO` switched the
+      camera to modes `1`, `2`, and `3`, confirmed by `GetImagingSettings` and
+      `/api/light`; mode `3` was restored.
+    - Device and PTZ `SendAuxiliaryCommand` accepted `WhiteLight|On` and
+      `tt:IRLamp|Auto` and switched modes `2` and `3`.
+    - PTZ `ContinuousMove`, `GetStatus` (`IDLE` -> `MOVING`), `Stop`, and
+      `GotoHomePosition` returned valid ONVIF responses.
+    - Startup capability probe reported only `double-light=true` on this camera;
+      LED, warning-LED, white-light schedule, pet LED, and road-lamp probes
+      timed out, so ONVIF advertised only the IRLamp/WhiteLight commands.
 - Synthetic PPCS responder replaying a captured camera keyframe:
   - RTSP/TCP and RTSP/UDP: ffmpeg decoded 26-29 frames over a 2-second run,
     H.264 Main 1280x720 plus PCMA 8000 Hz audio.
@@ -528,12 +704,20 @@ The example config uses placeholder values only.
 - One camera per process; one LAN PPCS connection per camera.
 - PTZ requires a working pan/tilt motor; commands still return success on the
   command channel when the motor is disconnected.
-- LED/warning-LED commands depend on camera firmware; on the test unit the LED
-  and warning-LED IOCTRLs timed out, while double-light IR/color/AI modes worked.
-- The APK's timed white-light schedule (`GET/SET_WHITE_LIGHT_EN`, `0x81e8`/
-  `0x81e6`) and road-lamp/pet-LED commands are not exposed by the native server.
-- No RTSP authentication or TLS and no authentication on the HTTP API. Keep both
-  on a trusted LAN or bind RTSP to localhost.
+- LED/warning-LED/schedule/pet-LED/road-lamp commands depend on camera firmware;
+  on the test unit all of those timed out, while double-light IR/color/AI modes
+  worked.
+- The full V360 Pro light feature set is reverse-engineered and exposed by the
+  HTTP API; ONVIF advertises and maps only features whose startup GET probe
+  succeeds. The white-light schedule is available over ONVIF only through the
+  `v360` Imaging extension (or `WhiteLightSchedule|On/Off` auxiliary commands)
+  when the camera supports it. ONVIF startup is delayed up to 3 seconds by
+  unsupported capability probes.
+- ONVIF has no authentication, events, analytics, snapshot URI, presets, or zoom.
+  `AbsoluteMove` uses a best-effort normalized-to-degrees mapping; PTZ physical
+  motion was not observable on the test unit.
+- No RTSP authentication or TLS and no authentication on the HTTP/ONVIF APIs.
+  Keep all listeners on a trusted LAN or bind RTSP to localhost.
 - No playback, SD-card access, or talk/audio-to-camera in the native crate; use
   the upstream GStreamer proxy where those are implemented.
 - No recording container output; use a dump or an RTSP client for recording.
@@ -563,8 +747,9 @@ upstream files.
 Cargo.toml                     workspace: ppcs, ppcs-proxy, v360-rtsp-native
 ppcs/                          upstream PPCS protocol crate (plus LAN bind fix)
 ppcs-proxy/                    upstream GStreamer RTSP + HTTP API binary
-v360-rtsp-native/              native Rust RTSP + HTTP + dump + QR decoder
-  src/main.rs                  PPCS live loop, RTSP/RTP, HTTP API, CLI
+v360-rtsp-native/              native Rust RTSP + ONVIF + HTTP + dump + QR decoder
+  src/main.rs                  PPCS live loop, RTSP/RTP, HTTP API, camera controls, CLI
+  src/onvif.rs                 ONVIF SOAP/HTTP services, WS-Discovery, imaging/aux mapping
   v360_rtsp.example.json       placeholder config
 docs/FINDINGS.md               reverse-engineering findings from this fork
 README.md                      this fork README

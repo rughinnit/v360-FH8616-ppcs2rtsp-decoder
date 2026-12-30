@@ -19,10 +19,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+mod onvif;
+
 const PPCS_PORT: u16 = 32108;
 const DEFAULT_RTSP_PORT: u16 = 8554;
 const DEFAULT_RTSP_PATH: &str = "/v360";
 const DEFAULT_HTTP_PORT: u16 = 8080;
+const DEFAULT_ONVIF_PORT: u16 = 8000;
 const DEFAULT_DUMP_OUTPUT: &str = "output.h264";
 const DEFAULT_CAMERA_IP: &str = "192.168.1.102";
 const RTP_PAYLOAD_H264: u8 = 96;
@@ -39,6 +42,26 @@ const IOTYPE_GET_DOUBLE_LIGHT_MODE_REQ: u32 = 33124;
 const IOTYPE_GET_DOUBLE_LIGHT_MODE_RESP: u32 = 33125;
 const IOTYPE_SET_DOUBLE_LIGHT_MODE_REQ: u32 = 33126;
 const IOTYPE_SET_DOUBLE_LIGHT_MODE_RESP: u32 = 33127;
+const IOTYPE_GET_WHITE_LIGHT_EN_REQ: u32 = 33256;
+const IOTYPE_GET_WHITE_LIGHT_EN_RESP: u32 = 33257;
+const IOTYPE_SET_WHITE_LIGHT_EN_REQ: u32 = 33254;
+const IOTYPE_SET_WHITE_LIGHT_EN_RESP: u32 = 33255;
+const IOTYPE_GET_PET_LED_REQ: u32 = 33180;
+const IOTYPE_GET_PET_LED_RESP: u32 = 33181;
+const IOTYPE_SET_PET_LED_REQ: u32 = 33182;
+const IOTYPE_SET_PET_LED_RESP: u32 = 33183;
+const IOTYPE_GET_ROAD_LAMP_HIGHLIGHT_REQ: u32 = 33188;
+const IOTYPE_GET_ROAD_LAMP_HIGHLIGHT_RESP: u32 = 33189;
+const IOTYPE_SET_ROAD_LAMP_HIGHLIGHT_REQ: u32 = 33190;
+const IOTYPE_SET_ROAD_LAMP_HIGHLIGHT_RESP: u32 = 33191;
+const IOTYPE_GET_ROAD_LAMP_LOWLIGHT_REQ: u32 = 33192;
+const IOTYPE_GET_ROAD_LAMP_LOWLIGHT_RESP: u32 = 33193;
+const IOTYPE_SET_ROAD_LAMP_LOWLIGHT_REQ: u32 = 33194;
+const IOTYPE_SET_ROAD_LAMP_LOWLIGHT_RESP: u32 = 33195;
+const IOTYPE_GET_ROAD_LAMP_TIME_REQ: u32 = 33184;
+const IOTYPE_GET_ROAD_LAMP_TIME_RESP: u32 = 33185;
+const IOTYPE_SET_ROAD_LAMP_TIME_REQ: u32 = 33186;
+const IOTYPE_SET_ROAD_LAMP_TIME_RESP: u32 = 33187;
 
 fn info(msg: impl AsRef<str>) {
     println!("[v360] {}", msg.as_ref());
@@ -83,6 +106,8 @@ struct Config {
     audio: Option<bool>,
     did: Option<String>,
     http_port: Option<u16>,
+    onvif_port: Option<u16>,
+    onvif_ip: Option<String>,
 }
 
 #[derive(Default)]
@@ -96,6 +121,8 @@ struct RawArgs {
     port: Option<u16>,
     path: Option<String>,
     http_port: Option<u16>,
+    onvif_port: Option<u16>,
+    onvif_ip: Option<String>,
     did: Option<String>,
     output: Option<String>,
     duration: Option<u64>,
@@ -119,6 +146,8 @@ struct Args {
     port: u16,
     path: String,
     http_port: u16,
+    onvif_port: u16,
+    onvif_ip: Option<String>,
     did: String,
     output: String,
     duration: u64,
@@ -149,6 +178,8 @@ fn print_help() {
            --port PORT           RTSP port (default {DEFAULT_RTSP_PORT})\n  \
            --path PATH           RTSP path (default {DEFAULT_RTSP_PATH})\n  \
            --http-port PORT      HTTP API port (default {DEFAULT_HTTP_PORT}; 0 disables)\n  \
+           --onvif-port PORT     ONVIF HTTP/WS-Discovery port (default {DEFAULT_ONVIF_PORT}; 0 disables)\n  \
+           --onvif-ip IP         advertised ONVIF IP (default detected LAN IP)\n  \
            -o, --output FILE     dump output file (default {DEFAULT_DUMP_OUTPUT})\n  \
            -t, --duration SEC    dump duration in seconds, 0 = unlimited\n  \
            --no-audio            serve video only\n  \
@@ -171,6 +202,8 @@ fn parse_cli(mut it: impl Iterator<Item = String>) -> Result<RawArgs> {
             "--port" => raw.port = Some(next_val(&mut it, "--port")?.parse().context("--port")?),
             "--path" => raw.path = Some(next_val(&mut it, "--path")?),
             "--http-port" => raw.http_port = Some(next_val(&mut it, "--http-port")?.parse().context("--http-port")?),
+            "--onvif-port" => raw.onvif_port = Some(next_val(&mut it, "--onvif-port")?.parse().context("--onvif-port")?),
+            "--onvif-ip" => raw.onvif_ip = Some(next_val(&mut it, "--onvif-ip")?),
             "-d" | "--did" => raw.did = Some(next_val(&mut it, "--did")?),
             "-o" | "--output" => raw.output = Some(next_val(&mut it, "--output")?),
             "-t" | "--duration" => raw.duration = Some(next_val(&mut it, "--duration")?.parse().context("--duration")?),
@@ -235,6 +268,12 @@ fn resolve_args(argv: Vec<String>) -> Result<Args> {
     let path = raw.path.or(cfg.path).unwrap_or_else(|| DEFAULT_RTSP_PATH.to_string());
     let path = if path.starts_with('/') { path } else { format!("/{}", path) };
     let http_port = raw.http_port.or(cfg.http_port).unwrap_or(DEFAULT_HTTP_PORT);
+    let onvif_port = raw.onvif_port.or(cfg.onvif_port).unwrap_or(DEFAULT_ONVIF_PORT);
+    let onvif_ip = raw.onvif_ip.or(cfg.onvif_ip).filter(|s| !s.trim().is_empty());
+    if let Some(ip) = onvif_ip.as_ref() {
+        ip.parse::<IpAddr>()
+            .with_context(|| format!("invalid --onvif-ip {}", ip))?;
+    }
     let did = raw.did.or(cfg.did).unwrap_or_default();
     let output = raw.output.unwrap_or_else(|| DEFAULT_DUMP_OUTPUT.to_string());
     let duration = raw.duration.unwrap_or(0);
@@ -248,6 +287,8 @@ fn resolve_args(argv: Vec<String>) -> Result<Args> {
         port,
         path,
         http_port,
+        onvif_port,
+        onvif_ip,
         did,
         output,
         duration,
@@ -309,6 +350,14 @@ impl Hub {
 
     fn set_resolution(&self, resolution: String) {
         *self.resolution.lock().unwrap() = resolution;
+    }
+
+    pub(crate) fn resolution_dimensions(&self) -> (u32, u32) {
+        let s = self.resolution.lock().unwrap();
+        let mut parts = s.split('x');
+        let w = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1280);
+        let h = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(720);
+        if w == 0 || h == 0 { (1280, 720) } else { (w, h) }
     }
 
     fn record_video_frame(&self, bytes: usize, key: bool) {
@@ -1260,7 +1309,7 @@ fn handle_cmd(data: &[u8], hub: &Arc<Hub>, pending: &Arc<PendingResponses>) {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct PendingResponses {
+pub(crate) struct PendingResponses {
     waiters: Mutex<HashMap<u32, Vec<(u64, oneshot::Sender<Vec<u8>>)>>>,
     next_id: AtomicU64,
 }
@@ -1306,7 +1355,7 @@ impl PendingResponses {
     }
 }
 
-async fn cam_request(
+pub(crate) async fn cam_request(
     session: &Arc<Session>,
     pending: &Arc<PendingResponses>,
     req_cmd: u32,
@@ -1328,12 +1377,13 @@ async fn cam_request(
     }
 }
 
-struct LightState {
-    mode: u32,
-    en_dim_light: u8,
-    brightness: u8,
-    support_dim_light: bool,
-    dim_light_open: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct LightState {
+    pub(crate) mode: u32,
+    pub(crate) en_dim_light: u8,
+    pub(crate) brightness: u8,
+    pub(crate) support_dim_light: bool,
+    pub(crate) dim_light_open: bool,
 }
 
 fn parse_light_state(p: &[u8]) -> Result<LightState> {
@@ -1352,7 +1402,7 @@ fn parse_light_state(p: &[u8]) -> Result<LightState> {
     })
 }
 
-fn light_mode_name(mode: u32) -> &'static str {
+pub(crate) fn light_mode_name(mode: u32) -> &'static str {
     match mode {
         1 => "ir_black_white",
         2 => "color_white_light",
@@ -1366,7 +1416,7 @@ fn light_mode_name(mode: u32) -> &'static str {
     }
 }
 
-fn parse_light_mode(v: &serde_json::Value) -> Result<u32, String> {
+pub(crate) fn parse_light_mode(v: &serde_json::Value) -> Result<u32, String> {
     if let Some(n) = v.as_u64() {
         return u32::try_from(n).map_err(|_| "mode out of range".to_string());
     }
@@ -1389,6 +1439,406 @@ fn parse_light_mode(v: &serde_json::Value) -> Result<u32, String> {
         return Ok(mode);
     }
     Err("mode must be an integer or string".to_string())
+}
+
+pub(crate) async fn get_light_state(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<LightState> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_DOUBLE_LIGHT_MODE_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_DOUBLE_LIGHT_MODE_RESP,
+    )
+    .await?;
+    parse_light_state(&p)
+}
+
+async fn set_double_light(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    mode: u32,
+    en_dim_light: u8,
+    brightness: u8,
+) -> Result<u32> {
+    let mut payload = [0u8; 8];
+    LittleEndian::write_u32(&mut payload[0..4], mode);
+    payload[4] = en_dim_light;
+    payload[5] = brightness;
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_SET_DOUBLE_LIGHT_MODE_REQ,
+        &payload,
+        IOTYPE_SET_DOUBLE_LIGHT_MODE_RESP,
+    )
+    .await?;
+    Ok(if p.len() >= 4 { LittleEndian::read_u32(&p[0..4]) } else { u32::MAX })
+}
+
+pub(crate) struct LightChange {
+    pub(crate) mode: u32,
+    pub(crate) brightness: Option<u8>,
+    pub(crate) en_dim_light: Option<u8>,
+    pub(crate) dim_light: Option<bool>,
+}
+
+pub(crate) struct LightApplyResult {
+    pub(crate) mode: u32,
+    pub(crate) en_dim_light: u8,
+    pub(crate) brightness: u8,
+    pub(crate) result: u32,
+}
+
+pub(crate) async fn apply_light_change(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    change: LightChange,
+) -> Result<LightApplyResult> {
+    let need_current = change.brightness.is_none()
+        || (change.en_dim_light.is_none() && change.dim_light.is_none());
+    let current = if need_current {
+        get_light_state(session, pending).await.ok()
+    } else {
+        None
+    };
+    let brightness = match change.brightness {
+        Some(b) => b,
+        None => {
+            let cur = current.as_ref().map(|c| c.brightness).unwrap_or(0);
+            if cur > 0 {
+                cur
+            } else if matches!(change.mode, 2 | 20 | 21) {
+                100
+            } else {
+                0
+            }
+        }
+    };
+    let en_dim = if let Some(e) = change.en_dim_light {
+        e
+    } else if let Some(open) = change.dim_light {
+        let support = current.as_ref().map(|c| c.support_dim_light).unwrap_or(false);
+        if support {
+            0x80 | if open { 1 } else { 0 }
+        } else if open {
+            1
+        } else {
+            0
+        }
+    } else if let Some(c) = current.as_ref() {
+        if c.support_dim_light {
+            0x80 | if c.dim_light_open { 1 } else { 0 }
+        } else {
+            c.en_dim_light
+        }
+    } else {
+        0
+    };
+    let result = set_double_light(session, pending, change.mode, en_dim, brightness).await?;
+    Ok(LightApplyResult {
+        mode: change.mode,
+        en_dim_light: en_dim,
+        brightness,
+        result,
+    })
+}
+
+pub(crate) async fn get_led_state(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<u8> {
+    let p = cam_request(
+        session,
+        pending,
+        IOCTRL_GET_LED_STATE_REQ,
+        &[0u8],
+        IOCTRL_GET_LED_STATE_RESP,
+    )
+    .await?;
+    Ok(p.first().copied().unwrap_or(0))
+}
+
+pub(crate) async fn set_led_state(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    value: u8,
+) -> Result<u8> {
+    let p = cam_request(
+        session,
+        pending,
+        IOCTRL_SET_LED_STATE_REQ,
+        &[value],
+        IOCTRL_SET_LED_STATE_RESP,
+    )
+    .await?;
+    Ok(p.first().copied().unwrap_or(0))
+}
+
+pub(crate) async fn get_warn_led(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<(u32, u32)> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_WARN_LED_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_WARN_LED_RESP,
+    )
+    .await?;
+    if p.len() < 8 {
+        bail!("short warn-led response ({} bytes)", p.len());
+    }
+    Ok((
+        LittleEndian::read_u32(&p[0..4]),
+        LittleEndian::read_u32(&p[4..8]),
+    ))
+}
+
+// White-light / road-lamp schedules: 7 days, 12 packed bytes per day.
+// Low nibble = even hour, high nibble = odd hour; each nibble is a 4-bit
+// mask for 15-minute slots (bit 0 = :00-:15, bit 1 = :15-:30, ...).
+pub(crate) type WeekSchedule = [[u8; 24]; 7];
+
+pub(crate) struct ScheduleState {
+    pub(crate) enabled: bool,
+    pub(crate) weekdays: WeekSchedule,
+}
+
+pub(crate) fn unpack_schedule(raw: &[u8]) -> Result<WeekSchedule> {
+    if raw.len() < 84 {
+        bail!("short schedule ({} bytes)", raw.len());
+    }
+    let mut out = [[0u8; 24]; 7];
+    for day in 0..7 {
+        for i in 0..12 {
+            let b = raw[day * 12 + i];
+            out[day][i * 2] = b & 0x0f;
+            out[day][i * 2 + 1] = (b >> 4) & 0x0f;
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn pack_schedule(days: &WeekSchedule) -> Result<[u8; 84]> {
+    let mut out = [0u8; 84];
+    for day in 0..7 {
+        for i in 0..12 {
+            let lo = days[day][i * 2];
+            let hi = days[day][i * 2 + 1];
+            if lo > 15 || hi > 15 {
+                bail!("schedule half-hour values must be 0-15");
+            }
+            out[day * 12 + i] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_schedule_response(p: &[u8], what: &str) -> Result<ScheduleState> {
+    if p.len() < 92 {
+        bail!("short {} response ({} bytes)", what, p.len());
+    }
+    let enabled = LittleEndian::read_u32(&p[84..88]) != 0;
+    let result = LittleEndian::read_u32(&p[88..92]);
+    if result != 0 {
+        bail!("{} camera returned result {}", what, result);
+    }
+    Ok(ScheduleState {
+        enabled,
+        weekdays: unpack_schedule(&p[0..84])?,
+    })
+}
+
+pub(crate) async fn get_white_light_schedule(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<ScheduleState> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_WHITE_LIGHT_EN_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_WHITE_LIGHT_EN_RESP,
+    )
+    .await?;
+    parse_schedule_response(&p, "white-light schedule")
+}
+
+pub(crate) async fn set_white_light_schedule(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    days: &WeekSchedule,
+    enabled: bool,
+) -> Result<u32> {
+    let packed = pack_schedule(days)?;
+    let mut payload = [0u8; 88];
+    payload[0..84].copy_from_slice(&packed);
+    LittleEndian::write_u32(&mut payload[84..88], if enabled { 1 } else { 0 });
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_SET_WHITE_LIGHT_EN_REQ,
+        &payload,
+        IOTYPE_SET_WHITE_LIGHT_EN_RESP,
+    )
+    .await?;
+    Ok(if p.len() >= 4 { LittleEndian::read_u32(&p[0..4]) } else { u32::MAX })
+}
+
+pub(crate) async fn get_pet_led(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<u32> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_PET_LED_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_PET_LED_RESP,
+    )
+    .await?;
+    if p.len() < 4 {
+        bail!("short pet-led response ({} bytes)", p.len());
+    }
+    Ok(LittleEndian::read_u32(&p[0..4]))
+}
+
+pub(crate) async fn set_pet_led(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    state: u32,
+) -> Result<u32> {
+    let mut payload = [0u8; 4];
+    LittleEndian::write_u32(&mut payload[0..4], state);
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_SET_PET_LED_REQ,
+        &payload,
+        IOTYPE_SET_PET_LED_RESP,
+    )
+    .await?;
+    if p.len() < 4 {
+        bail!("short pet-led response ({} bytes)", p.len());
+    }
+    Ok(LittleEndian::read_u32(&p[0..4]))
+}
+
+pub(crate) async fn get_road_lamp_highlight(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<(u32, u8)> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_ROAD_LAMP_HIGHLIGHT_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_ROAD_LAMP_HIGHLIGHT_RESP,
+    )
+    .await?;
+    if p.len() < 5 {
+        bail!("short road-lamp highlight response ({} bytes)", p.len());
+    }
+    Ok((LittleEndian::read_u32(&p[0..4]), p[4]))
+}
+
+pub(crate) async fn set_road_lamp_highlight(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    mode: u32,
+    brightness: u8,
+) -> Result<u32> {
+    let mut payload = [0u8; 5];
+    LittleEndian::write_u32(&mut payload[0..4], mode);
+    payload[4] = brightness;
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_SET_ROAD_LAMP_HIGHLIGHT_REQ,
+        &payload,
+        IOTYPE_SET_ROAD_LAMP_HIGHLIGHT_RESP,
+    )
+    .await?;
+    Ok(if p.len() >= 4 { LittleEndian::read_u32(&p[0..4]) } else { u32::MAX })
+}
+
+pub(crate) async fn get_road_lamp_lowlight(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<(u32, u8)> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_ROAD_LAMP_LOWLIGHT_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_ROAD_LAMP_LOWLIGHT_RESP,
+    )
+    .await?;
+    if p.len() < 5 {
+        bail!("short road-lamp lowlight response ({} bytes)", p.len());
+    }
+    Ok((LittleEndian::read_u32(&p[0..4]), p[4]))
+}
+
+pub(crate) async fn set_road_lamp_lowlight(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    mode: u32,
+    brightness: u8,
+) -> Result<u32> {
+    let mut payload = [0u8; 5];
+    LittleEndian::write_u32(&mut payload[0..4], mode);
+    payload[4] = brightness;
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_SET_ROAD_LAMP_LOWLIGHT_REQ,
+        &payload,
+        IOTYPE_SET_ROAD_LAMP_LOWLIGHT_RESP,
+    )
+    .await?;
+    Ok(if p.len() >= 4 { LittleEndian::read_u32(&p[0..4]) } else { u32::MAX })
+}
+
+pub(crate) async fn get_road_lamp_schedule(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+) -> Result<ScheduleState> {
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_GET_ROAD_LAMP_TIME_REQ,
+        &[0u8; 4],
+        IOTYPE_GET_ROAD_LAMP_TIME_RESP,
+    )
+    .await?;
+    parse_schedule_response(&p, "road-lamp schedule")
+}
+
+pub(crate) async fn set_road_lamp_schedule(
+    session: &Arc<Session>,
+    pending: &Arc<PendingResponses>,
+    days: &WeekSchedule,
+) -> Result<u32> {
+    let packed = pack_schedule(days)?;
+    // The APK derives the enable flag from any full-hour slot (value 15).
+    let enabled = days.iter().flatten().any(|v| *v == 15);
+    let mut payload = [0u8; 88];
+    payload[0..84].copy_from_slice(&packed);
+    LittleEndian::write_u32(&mut payload[84..88], if enabled { 1 } else { 0 });
+    let p = cam_request(
+        session,
+        pending,
+        IOTYPE_SET_ROAD_LAMP_TIME_REQ,
+        &payload,
+        IOTYPE_SET_ROAD_LAMP_TIME_RESP,
+    )
+    .await?;
+    Ok(if p.len() >= 4 { LittleEndian::read_u32(&p[0..4]) } else { u32::MAX })
 }
 
 // ---------------------------------------------------------------------------
@@ -1446,6 +1896,70 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_json_object(body: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {}", e))?;
+    match v {
+        serde_json::Value::Object(obj) => Ok(obj),
+        _ => Err("body must be a JSON object".to_string()),
+    }
+}
+
+fn json_bool(v: &serde_json::Value) -> Option<bool> {
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_week_schedule_value(v: &serde_json::Value) -> Result<WeekSchedule, String> {
+    let days = v
+        .get("weekdays")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "missing weekdays array (7 days x 24 hours)".to_string())?;
+    if days.len() != 7 {
+        return Err("weekdays must contain 7 days".to_string());
+    }
+    let mut out = [[0u8; 24]; 7];
+    for (d, day) in days.iter().enumerate() {
+        let hours = day
+            .as_array()
+            .ok_or_else(|| format!("weekdays[{}] must be an array", d))?;
+        if hours.len() != 24 {
+            return Err(format!("weekdays[{}] must contain 24 hours", d));
+        }
+        for (h, hour) in hours.iter().enumerate() {
+            let n = hour
+                .as_u64()
+                .ok_or_else(|| format!("weekdays[{}][{}] must be an integer 0-15", d, h))?;
+            if n > 15 {
+                return Err(format!("weekdays[{}][{}] must be 0-15", d, h));
+            }
+            out[d][h] = n as u8;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_percent(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u8, String> {
+    let n = obj
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("{} must be an integer 0-100", key))?;
+    if n > 100 {
+        return Err(format!("{} must be 0-100", key));
+    }
+    Ok(n as u8)
 }
 
 async fn dispatch_http(
@@ -1540,15 +2054,13 @@ async fn dispatch_http(
             }
             http_ok()
         }
-        ("GET", "/api/led") => {
-            match cam_request(session, pending, IOCTRL_GET_LED_STATE_REQ, &[0u8], IOCTRL_GET_LED_STATE_RESP).await {
-                Ok(p) => {
-                    let status = p.first().copied().unwrap_or(0);
-                    ("200 OK", serde_json::json!({ "status": status, "on": status != 0 }).to_string())
-                }
-                Err(e) => http_error("502 Bad Gateway", e.to_string()),
-            }
-        }
+        ("GET", "/api/led") => match get_led_state(session, pending).await {
+            Ok(status) => (
+                "200 OK",
+                serde_json::json!({ "status": status, "on": status != 0 }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
         ("POST", "/api/led") => {
             let v: serde_json::Value = match serde_json::from_slice(body) {
                 Ok(v) => v,
@@ -1582,33 +2094,24 @@ async fn dispatch_http(
                 Err(e) => http_error("502 Bad Gateway", e.to_string()),
             }
         }
-        ("GET", "/api/light") => {
-            match cam_request(session, pending, IOTYPE_GET_DOUBLE_LIGHT_MODE_REQ, &[0u8; 4], IOTYPE_GET_DOUBLE_LIGHT_MODE_RESP).await {
-                Ok(p) => match parse_light_state(&p) {
-                    Ok(st) => {
-                        let out = serde_json::json!({
-                            "mode": st.mode,
-                            "mode_name": light_mode_name(st.mode),
-                            "en_dim_light": st.en_dim_light,
-                            "support_dim_light": st.support_dim_light,
-                            "dim_light_open": st.dim_light_open,
-                            "brightness": st.brightness,
-                        });
-                        ("200 OK", out.to_string())
-                    }
-                    Err(e) => http_error("502 Bad Gateway", e.to_string()),
-                },
-                Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        ("GET", "/api/light") => match get_light_state(session, pending).await {
+            Ok(st) => {
+                let out = serde_json::json!({
+                    "mode": st.mode,
+                    "mode_name": light_mode_name(st.mode),
+                    "en_dim_light": st.en_dim_light,
+                    "support_dim_light": st.support_dim_light,
+                    "dim_light_open": st.dim_light_open,
+                    "brightness": st.brightness,
+                });
+                ("200 OK", out.to_string())
             }
-        }
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
         ("POST", "/api/light") => {
-            let v: serde_json::Value = match serde_json::from_slice(body) {
-                Ok(v) => v,
-                Err(e) => return http_error("400 Bad Request", format!("invalid JSON: {}", e)),
-            };
-            let obj = match v.as_object() {
-                Some(o) => o,
-                None => return http_error("400 Bad Request", "body must be a JSON object"),
+            let obj = match parse_json_object(body) {
+                Ok(o) => o,
+                Err(e) => return http_error("400 Bad Request", e),
             };
             let mode = match obj.get("mode") {
                 Some(m) => match parse_light_mode(m) {
@@ -1617,80 +2120,242 @@ async fn dispatch_http(
                 },
                 None => return http_error("400 Bad Request", "missing mode"),
             };
-            let brightness_req: Option<u8> = match obj.get("brightness") {
+            let brightness = match obj.get("brightness") {
                 Some(b) => match b.as_u64() {
                     Some(n) if n <= 100 => Some(n as u8),
                     _ => return http_error("400 Bad Request", "brightness must be 0-100"),
                 },
                 None => None,
             };
-            let en_dim_req: Option<u8> = match obj.get("en_dim_light") {
+            let en_dim_light = match obj.get("en_dim_light") {
                 Some(x) => match x.as_u64() {
                     Some(n) if n <= 255 => Some(n as u8),
                     _ => return http_error("400 Bad Request", "en_dim_light must be 0-255"),
                 },
                 None => None,
             };
-            let dim_req: Option<bool> = match obj.get("dim_light") {
+            let dim_light = match obj.get("dim_light") {
                 Some(x) => match x.as_bool() {
                     Some(b) => Some(b),
                     None => return http_error("400 Bad Request", "dim_light must be boolean"),
                 },
                 None => None,
             };
-            let need_current = brightness_req.is_none() || (en_dim_req.is_none() && dim_req.is_none());
-            let current = if need_current {
-                cam_request(session, pending, IOTYPE_GET_DOUBLE_LIGHT_MODE_REQ, &[0u8; 4], IOTYPE_GET_DOUBLE_LIGHT_MODE_RESP)
-                    .await
-                    .ok()
-                    .and_then(|p| parse_light_state(&p).ok())
-            } else {
-                None
-            };
-            let brightness = brightness_req
-                .or_else(|| current.as_ref().map(|c| if c.brightness == 0 { 100 } else { c.brightness }))
-                .unwrap_or(100);
-            let en_dim = if let Some(e) = en_dim_req {
-                e
-            } else if let Some(d) = dim_req {
-                let support = current.as_ref().map(|c| c.support_dim_light).unwrap_or(false);
-                if support { 0x80 | if d { 1 } else { 0 } } else { 0 }
-            } else {
-                current.as_ref().map(|c| c.en_dim_light).unwrap_or(0)
-            };
-            let mut payload = [0u8; 8];
-            LittleEndian::write_u32(&mut payload[0..4], mode);
-            payload[4] = en_dim;
-            payload[5] = brightness;
-            match cam_request(session, pending, IOTYPE_SET_DOUBLE_LIGHT_MODE_REQ, &payload, IOTYPE_SET_DOUBLE_LIGHT_MODE_RESP).await {
-                Ok(p) => {
-                    let result = if p.len() >= 4 { LittleEndian::read_u32(&p[0..4]) } else { u32::MAX };
+            match apply_light_change(
+                session,
+                pending,
+                LightChange {
+                    mode,
+                    brightness,
+                    en_dim_light,
+                    dim_light,
+                },
+            )
+            .await
+            {
+                Ok(r) => {
                     let out = serde_json::json!({
-                        "ok": result == 0,
-                        "result": result,
-                        "mode": mode,
-                        "mode_name": light_mode_name(mode),
-                        "en_dim_light": en_dim,
-                        "brightness": brightness,
+                        "ok": r.result == 0,
+                        "result": r.result,
+                        "mode": r.mode,
+                        "mode_name": light_mode_name(r.mode),
+                        "en_dim_light": r.en_dim_light,
+                        "brightness": r.brightness,
                     });
                     ("200 OK", out.to_string())
                 }
                 Err(e) => http_error("502 Bad Gateway", e.to_string()),
             }
         }
-        ("GET", "/api/warn-led") => {
-            match cam_request(session, pending, IOTYPE_GET_WARN_LED_REQ, &[0u8; 4], IOTYPE_GET_WARN_LED_RESP).await {
-                Ok(p) => {
-                    if p.len() < 8 {
-                        return http_error("502 Bad Gateway", format!("short warn-led response ({} bytes)", p.len()));
-                    }
-                    let open_switch = LittleEndian::read_u32(&p[0..4]);
-                    let secs = LittleEndian::read_u32(&p[4..8]);
-                    ("200 OK", serde_json::json!({ "open_switch": open_switch, "secs": secs }).to_string())
-                }
+        ("GET", "/api/white-light/schedule") => match get_white_light_schedule(session, pending).await {
+            Ok(st) => (
+                "200 OK",
+                serde_json::json!({ "enabled": st.enabled, "weekdays": st.weekdays }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
+        ("POST", "/api/white-light/schedule") => {
+            let obj = match parse_json_object(body) {
+                Ok(o) => o,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let v = serde_json::Value::Object(obj);
+            let enabled = match v.get("enabled").and_then(json_bool) {
+                Some(b) => b,
+                None => return http_error("400 Bad Request", "missing enabled boolean"),
+            };
+            let days = match parse_week_schedule_value(&v) {
+                Ok(d) => d,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            match set_white_light_schedule(session, pending, &days, enabled).await {
+                Ok(result) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": result == 0,
+                        "result": result,
+                        "enabled": enabled,
+                        "weekdays": days,
+                    })
+                    .to_string(),
+                ),
                 Err(e) => http_error("502 Bad Gateway", e.to_string()),
             }
         }
+        ("GET", "/api/pet-led") => match get_pet_led(session, pending).await {
+            Ok(state) => (
+                "200 OK",
+                serde_json::json!({ "state": state, "on": state != 0 }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
+        ("POST", "/api/pet-led") => {
+            let obj = match parse_json_object(body) {
+                Ok(o) => o,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let state: u32 = if let Some(st) = obj.get("state") {
+                match st.as_u64() {
+                    Some(0) => 0,
+                    Some(1) => 1,
+                    _ => return http_error("400 Bad Request", "state must be 0 or 1"),
+                }
+            } else if let Some(on) = obj.get("on") {
+                match on.as_bool() {
+                    Some(true) => 1,
+                    Some(false) => 0,
+                    None => return http_error("400 Bad Request", "on must be boolean"),
+                }
+            } else {
+                return http_error("400 Bad Request", "provide on (boolean) or state (0/1)");
+            };
+            match set_pet_led(session, pending, state).await {
+                Ok(actual) => (
+                    "200 OK",
+                    serde_json::json!({ "ok": true, "state": actual, "on": actual != 0 }).to_string(),
+                ),
+                Err(e) => http_error("502 Bad Gateway", e.to_string()),
+            }
+        }
+        ("GET", "/api/road-lamp/highlight") => match get_road_lamp_highlight(session, pending).await {
+            Ok((mode, brightness)) => (
+                "200 OK",
+                serde_json::json!({ "mode": mode, "brightness": brightness }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
+        ("POST", "/api/road-lamp/highlight") => {
+            let obj = match parse_json_object(body) {
+                Ok(o) => o,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let mode = match obj.get("mode") {
+                Some(serde_json::Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                    "off" | "not_open" => 0,
+                    "pass" | "motion" | "someone" | "someone_pass" => 1,
+                    "always" | "always_on" | "on" => 2,
+                    other => return http_error("400 Bad Request", format!("unknown mode: {}", other)),
+                },
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= 2 => n as u32,
+                    _ => return http_error("400 Bad Request", "mode must be 0, 1, or 2"),
+                },
+                None => return http_error("400 Bad Request", "missing mode"),
+            };
+            let brightness = match parse_percent(&obj, "brightness") {
+                Ok(b) => b,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            match set_road_lamp_highlight(session, pending, mode, brightness).await {
+                Ok(result) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": result == 0,
+                        "result": result,
+                        "mode": mode,
+                        "brightness": brightness,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => http_error("502 Bad Gateway", e.to_string()),
+            }
+        }
+        ("GET", "/api/road-lamp/lowlight") => match get_road_lamp_lowlight(session, pending).await {
+            Ok((mode, brightness)) => (
+                "200 OK",
+                serde_json::json!({ "mode": mode, "brightness": brightness }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
+        ("POST", "/api/road-lamp/lowlight") => {
+            let obj = match parse_json_object(body) {
+                Ok(o) => o,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let brightness = match parse_percent(&obj, "brightness") {
+                Ok(b) => b,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let mode = match obj.get("mode") {
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= u32::MAX as u64 => n as u32,
+                    _ => return http_error("400 Bad Request", "mode must be a non-negative integer"),
+                },
+                None => 2,
+            };
+            match set_road_lamp_lowlight(session, pending, mode, brightness).await {
+                Ok(result) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": result == 0,
+                        "result": result,
+                        "mode": mode,
+                        "brightness": brightness,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => http_error("502 Bad Gateway", e.to_string()),
+            }
+        }
+        ("GET", "/api/road-lamp/schedule") => match get_road_lamp_schedule(session, pending).await {
+            Ok(st) => (
+                "200 OK",
+                serde_json::json!({ "enabled": st.enabled, "weekdays": st.weekdays }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
+        ("POST", "/api/road-lamp/schedule") => {
+            let obj = match parse_json_object(body) {
+                Ok(o) => o,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let v = serde_json::Value::Object(obj);
+            let days = match parse_week_schedule_value(&v) {
+                Ok(d) => d,
+                Err(e) => return http_error("400 Bad Request", e),
+            };
+            let enabled = days.iter().flatten().any(|x| *x == 15);
+            match set_road_lamp_schedule(session, pending, &days).await {
+                Ok(result) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": result == 0,
+                        "result": result,
+                        "enabled": enabled,
+                        "weekdays": days,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => http_error("502 Bad Gateway", e.to_string()),
+            }
+        }
+        ("GET", "/api/warn-led") => match get_warn_led(session, pending).await {
+            Ok((open_switch, secs)) => (
+                "200 OK",
+                serde_json::json!({ "open_switch": open_switch, "secs": secs }).to_string(),
+            ),
+            Err(e) => http_error("502 Bad Gateway", e.to_string()),
+        },
         _ => http_error("404 Not Found", "not found"),
     }
 }
@@ -1901,6 +2566,35 @@ async fn run_rtsp(args: Args) -> Result<()> {
             }
         });
     }
+    if args.onvif_port > 0 {
+        let onvif_cfg = onvif::OnvifConfig {
+            port: args.onvif_port,
+            advertise_ip: args
+                .onvif_ip
+                .clone()
+                .unwrap_or_else(|| local_ip.clone()),
+            local_ip: local_ip.clone(),
+            rtsp_port: args.port,
+            rtsp_path: args.path.clone(),
+            audio: args.audio,
+            did: args.did.clone(),
+        };
+        let onvif_session = session.clone();
+        let onvif_hub = hub.clone();
+        let onvif_pending = pending.clone();
+        tokio::spawn(async move {
+            if let Err(e) = onvif::start_onvif_server(
+                onvif_session,
+                onvif_hub,
+                onvif_pending,
+                onvif_cfg,
+            )
+            .await
+            {
+                eprintln!("[v360] ONVIF server error: {:#}", e);
+            }
+        });
+    }
     info("streaming. Press Ctrl+C to stop.");
 
     let mut video_buf: Vec<u8> = Vec::new();
@@ -2082,5 +2776,26 @@ mod tests {
         pending.resolve(1290, vec![1]);
         assert_eq!(rx.await.unwrap(), vec![1]);
         assert!(pending.waiters.lock().unwrap().get(&1290).is_none());
+    }
+
+    #[test]
+    fn schedule_nibble_pack_roundtrip() {
+        let mut days = [[0u8; 24]; 7];
+        // 20:00-06:00 full 15-minute slots, matching the app default.
+        for day in days.iter_mut() {
+            for hour in (0..6).chain(20..24) {
+                day[hour] = 0x0f;
+            }
+        }
+        days[2][13] = 0x05; // 13:00-13:15 and 13:30-13:45
+        let packed = pack_schedule(&days).unwrap();
+        assert_eq!(packed[0], 0xff); // day 0, hours 0 and 1 both full
+        assert_eq!(packed[2], 0xff); // day 0, hours 4 and 5 both full
+        assert_eq!(packed[3], 0x00); // day 0, hours 6 and 7 off
+        assert_eq!(packed[10], 0xff); // day 0, hours 20 and 21 both full
+        assert_eq!(packed[11], 0xff); // day 0, hours 22 and 23 both full
+        assert_eq!(packed[2 * 12 + 6], 0x50); // day 2, hour 12 off, hour 13 mask 5
+        assert_eq!(unpack_schedule(&packed).unwrap(), days);
+        assert!(pack_schedule(&[[16u8; 24]; 7]).is_err());
     }
 }
