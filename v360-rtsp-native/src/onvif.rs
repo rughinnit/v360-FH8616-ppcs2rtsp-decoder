@@ -2,7 +2,7 @@ use crate::{
     apply_light_change, get_led_state, get_light_state, get_pet_led, get_road_lamp_highlight,
     get_road_lamp_lowlight, get_road_lamp_schedule, get_warn_led, get_white_light_schedule,
     pack_schedule, set_led_state, set_pet_led, set_white_light_schedule, unpack_schedule,
-    LightChange, LightState, PendingResponses, WeekSchedule, Hub,
+    LightChange, LightState, PendingResponses, SharedSession, WeekSchedule, Hub,
 };
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -98,7 +98,7 @@ impl CameraCapabilities {
 }
 
 struct OnvifState {
-    session: Arc<Session>,
+    shared: Arc<SharedSession>,
     pending: Arc<PendingResponses>,
     hub: Arc<Hub>,
     config: OnvifConfig,
@@ -112,7 +112,7 @@ struct OnvifState {
 
 impl OnvifState {
     fn new(
-        session: Arc<Session>,
+        shared: Arc<SharedSession>,
         hub: Arc<Hub>,
         pending: Arc<PendingResponses>,
         config: OnvifConfig,
@@ -120,7 +120,7 @@ impl OnvifState {
     ) -> Self {
         let uuid = new_uuid();
         Self {
-            session,
+            shared,
             pending,
             hub,
             config,
@@ -131,6 +131,36 @@ impl OnvifState {
             instance_id: unix_secs(),
             message_counter: AtomicU64::new(1),
         }
+    }
+
+    fn session(&self) -> std::result::Result<Arc<Session>, SoapFault> {
+        self.shared.current().ok_or_else(|| {
+            SoapFault::receiver(
+                "ter:ActionNotSupported",
+                "camera session is disconnected; reconnecting",
+            )
+        })
+    }
+
+    async fn ptz_move(&self, direction: u8, speed: u8) -> std::result::Result<(), SoapFault> {
+        let session = self.session()?;
+        session
+            .ptz_move(direction, speed)
+            .await
+            .map_err(camera_fault)
+    }
+
+    async fn ptz_set_pos(&self, pan: i16, tilt: i16) -> std::result::Result<(), SoapFault> {
+        let session = self.session()?;
+        session
+            .ptz_set_pos(0, pan, tilt)
+            .await
+            .map_err(camera_fault)
+    }
+
+    async fn ptz_home(&self) -> std::result::Result<(), SoapFault> {
+        let session = self.session()?;
+        session.ptz_home().await.map_err(camera_fault)
     }
 
     fn service_url(&self, path: &str) -> String {
@@ -218,13 +248,16 @@ fn camera_result_fault(result: u32) -> SoapFault {
 }
 
 pub(crate) async fn start_onvif_server(
-    session: Arc<Session>,
+    shared: Arc<SharedSession>,
     hub: Arc<Hub>,
     pending: Arc<PendingResponses>,
     config: OnvifConfig,
 ) -> Result<()> {
     let port = config.port;
-    let capabilities = probe_camera_capabilities(&session, &pending).await;
+    let capabilities = match shared.current() {
+        Some(session) => probe_camera_capabilities(&session, &pending).await,
+        None => CameraCapabilities::default(),
+    };
     println!(
         "[v360] camera light features: double-light={}, led={}, white-light-schedule={}, pet-led={}, road-lamp={}",
         capabilities.light,
@@ -234,7 +267,7 @@ pub(crate) async fn start_onvif_server(
         capabilities.road_lamp
     );
     let state = Arc::new(OnvifState::new(
-        session,
+        shared,
         hub,
         pending,
         config,
@@ -652,11 +685,7 @@ async fn dispatch_action<'a, 'input>(
                     SoapFault::sender("ter:InvalidArgVal", "invalid PTZ direction")
                 })?;
                 let speed = speed_from_xy(x, y);
-                state
-                    .session
-                    .ptz_move(direction, speed)
-                    .await
-                    .map_err(camera_fault)?;
+                state.ptz_move(direction, speed).await?;
                 let generation = state.move_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 *state.moving.lock().unwrap() = Some(direction);
                 if let Some(timeout) = descendant_text(node, "Timeout")
@@ -678,11 +707,7 @@ async fn dispatch_action<'a, 'input>(
                     SoapFault::sender("ter:InvalidArgVal", "invalid PTZ direction")
                 })?;
                 let speed = speed_from_xy(x, y);
-                state
-                    .session
-                    .ptz_move(direction, speed)
-                    .await
-                    .map_err(camera_fault)?;
+                state.ptz_move(direction, speed).await?;
                 let generation = state.move_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 *state.moving.lock().unwrap() = Some(direction);
                 let magnitude = x.abs().max(y.abs()).clamp(0.05, 1.0);
@@ -701,11 +726,7 @@ async fn dispatch_action<'a, 'input>(
             let tilt = (y.clamp(-1.0, 1.0) * 90.0).round() as i16;
             state.move_generation.fetch_add(1, Ordering::Relaxed);
             *state.moving.lock().unwrap() = None;
-            state
-                .session
-                .ptz_set_pos(0, pan, tilt)
-                .await
-                .map_err(camera_fault)?;
+            state.ptz_set_pos(pan, tilt).await?;
             Ok("<tptz:AbsoluteMoveResponse/>".to_string())
         }
         (NS_TPTZ, "Stop") => {
@@ -715,7 +736,7 @@ async fn dispatch_action<'a, 'input>(
         (NS_TPTZ, "GotoHomePosition") => {
             state.move_generation.fetch_add(1, Ordering::Relaxed);
             *state.moving.lock().unwrap() = None;
-            state.session.ptz_home().await.map_err(camera_fault)?;
+            state.ptz_home().await?;
             Ok("<tptz:GotoHomePositionResponse/>".to_string())
         }
         (NS_TPTZ, "SetHomePosition") => Ok("<tptz:SetHomePositionResponse/>".to_string()),
@@ -1013,18 +1034,14 @@ fn speed_from_xy(x: f64, y: f64) -> u8 {
 async fn ptz_stop(state: &Arc<OnvifState>) -> std::result::Result<(), SoapFault> {
     state.move_generation.fetch_add(1, Ordering::Relaxed);
     *state.moving.lock().unwrap() = None;
-    state
-        .session
-        .ptz_move(PTZ_STOP, 0)
-        .await
-        .map_err(camera_fault)
+    state.ptz_move(PTZ_STOP, 0).await
 }
 
 fn spawn_auto_stop(state: Arc<OnvifState>, generation: u64, duration: Duration) {
     tokio::spawn(async move {
         tokio::time::sleep(duration).await;
         if state.move_generation.load(Ordering::Relaxed) == generation {
-            let _ = state.session.ptz_move(PTZ_STOP, 0).await;
+            let _ = state.ptz_move(PTZ_STOP, 0).await;
             *state.moving.lock().unwrap() = None;
         }
     });
@@ -1084,12 +1101,13 @@ fn imaging_settings_xml_for(st: &LightState, schedule_xml: Option<&str>) -> Stri
 }
 
 async fn imaging_settings_xml(state: &Arc<OnvifState>) -> std::result::Result<String, SoapFault> {
-    let st = get_light_state(&state.session, &state.pending)
+    let session = state.session()?;
+    let st = get_light_state(&session, &state.pending)
         .await
         .map_err(camera_fault)?;
     let mut schedule_xml = None;
     if state.capabilities.white_light_schedule {
-        if let Ok(sched) = get_white_light_schedule(&state.session, &state.pending).await {
+        if let Ok(sched) = get_white_light_schedule(&session, &state.pending).await {
             if let Ok(packed) = pack_schedule(&sched.weekdays) {
                 schedule_xml = Some(format!(
                     "<v360:WhiteLightSchedule enabled=\"{}\">{}</v360:WhiteLightSchedule>",
@@ -1123,6 +1141,7 @@ async fn set_imaging_settings(
     state: &Arc<OnvifState>,
     node: Node<'_, '_>,
 ) -> std::result::Result<String, SoapFault> {
+    let session = state.session()?;
     let settings = node
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "ImagingSettings")
@@ -1296,7 +1315,7 @@ async fn set_imaging_settings(
     if has_light_change {
         let current = if mode_req.is_none() {
             Some(
-                get_light_state(&state.session, &state.pending)
+                get_light_state(&session, &state.pending)
                     .await
                     .map_err(camera_fault)?,
             )
@@ -1308,7 +1327,7 @@ async fn set_imaging_settings(
             .or_else(|| current.as_ref().map(|c| c.mode))
             .unwrap_or(3);
         let res = apply_light_change(
-            &state.session,
+            &session,
             &state.pending,
             LightChange {
                 mode,
@@ -1324,7 +1343,7 @@ async fn set_imaging_settings(
         }
     }
     if let Some((days, enabled)) = schedule_req {
-        let result = set_white_light_schedule(&state.session, &state.pending, &days, enabled)
+        let result = set_white_light_schedule(&session, &state.pending, &days, enabled)
             .await
             .map_err(camera_fault)?;
         if result != 0 {
@@ -1342,6 +1361,7 @@ async fn apply_aux_command(
     state: &Arc<OnvifState>,
     command: &str,
 ) -> std::result::Result<(), SoapFault> {
+    let session = state.session()?;
     let cmd = command.trim();
     let lower = cmd.to_ascii_lowercase();
     let mode = if let Some(rest) = lower
@@ -1377,7 +1397,7 @@ async fn apply_aux_command(
 
     if let Some(mode) = mode {
         let res = apply_light_change(
-            &state.session,
+            &session,
             &state.pending,
             LightChange {
                 mode,
@@ -1396,31 +1416,31 @@ async fn apply_aux_command(
 
     match lower.as_str() {
         "tt:led|on" | "led|on" => {
-            set_led_state(&state.session, &state.pending, 1)
+            set_led_state(&session, &state.pending, 1)
                 .await
                 .map_err(camera_fault)?;
             Ok(())
         }
         "tt:led|off" | "led|off" => {
-            set_led_state(&state.session, &state.pending, 0)
+            set_led_state(&session, &state.pending, 0)
                 .await
                 .map_err(camera_fault)?;
             Ok(())
         }
         "petled|on" => {
-            set_pet_led(&state.session, &state.pending, 1)
+            set_pet_led(&session, &state.pending, 1)
                 .await
                 .map_err(camera_fault)?;
             Ok(())
         }
         "petled|off" => {
-            set_pet_led(&state.session, &state.pending, 0)
+            set_pet_led(&session, &state.pending, 0)
                 .await
                 .map_err(camera_fault)?;
             Ok(())
         }
         "petled|get" => {
-            get_pet_led(&state.session, &state.pending)
+            get_pet_led(&session, &state.pending)
                 .await
                 .map_err(camera_fault)?;
             Ok(())
@@ -1433,11 +1453,11 @@ async fn apply_aux_command(
                     "white-light schedule is not supported by this camera",
                 ));
             }
-            let sched = get_white_light_schedule(&state.session, &state.pending)
+            let sched = get_white_light_schedule(&session, &state.pending)
                 .await
                 .map_err(camera_fault)?;
             let result = set_white_light_schedule(
-                &state.session,
+                &session,
                 &state.pending,
                 &sched.weekdays,
                 lower.ends_with("|on"),

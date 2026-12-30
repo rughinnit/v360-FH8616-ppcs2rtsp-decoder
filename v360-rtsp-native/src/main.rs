@@ -26,6 +26,7 @@ const DEFAULT_RTSP_PORT: u16 = 8554;
 const DEFAULT_RTSP_PATH: &str = "/v360";
 const DEFAULT_HTTP_PORT: u16 = 8080;
 const DEFAULT_ONVIF_PORT: u16 = 8000;
+const DEFAULT_STALE_TIMEOUT: u64 = 20;
 const DEFAULT_DUMP_OUTPUT: &str = "output.h264";
 const DEFAULT_CAMERA_IP: &str = "192.168.1.102";
 const RTP_PAYLOAD_H264: u8 = 96;
@@ -108,6 +109,7 @@ struct Config {
     http_port: Option<u16>,
     onvif_port: Option<u16>,
     onvif_ip: Option<String>,
+    stale_timeout: Option<u64>,
 }
 
 #[derive(Default)]
@@ -123,6 +125,7 @@ struct RawArgs {
     http_port: Option<u16>,
     onvif_port: Option<u16>,
     onvif_ip: Option<String>,
+    stale_timeout: Option<u64>,
     did: Option<String>,
     output: Option<String>,
     duration: Option<u64>,
@@ -148,6 +151,7 @@ struct Args {
     http_port: u16,
     onvif_port: u16,
     onvif_ip: Option<String>,
+    stale_timeout: u64,
     did: String,
     output: String,
     duration: u64,
@@ -180,6 +184,7 @@ fn print_help() {
            --http-port PORT      HTTP API port (default {DEFAULT_HTTP_PORT}; 0 disables)\n  \
            --onvif-port PORT     ONVIF HTTP/WS-Discovery port (default {DEFAULT_ONVIF_PORT}; 0 disables)\n  \
            --onvif-ip IP         advertised ONVIF IP (default detected LAN IP)\n  \
+           --stale-timeout SEC   reconnect after SEC of no camera data (default {DEFAULT_STALE_TIMEOUT}; 0 disables)\n  \
            -o, --output FILE     dump output file (default {DEFAULT_DUMP_OUTPUT})\n  \
            -t, --duration SEC    dump duration in seconds, 0 = unlimited\n  \
            --no-audio            serve video only\n  \
@@ -204,6 +209,7 @@ fn parse_cli(mut it: impl Iterator<Item = String>) -> Result<RawArgs> {
             "--http-port" => raw.http_port = Some(next_val(&mut it, "--http-port")?.parse().context("--http-port")?),
             "--onvif-port" => raw.onvif_port = Some(next_val(&mut it, "--onvif-port")?.parse().context("--onvif-port")?),
             "--onvif-ip" => raw.onvif_ip = Some(next_val(&mut it, "--onvif-ip")?),
+            "--stale-timeout" => raw.stale_timeout = Some(next_val(&mut it, "--stale-timeout")?.parse().context("--stale-timeout")?),
             "-d" | "--did" => raw.did = Some(next_val(&mut it, "--did")?),
             "-o" | "--output" => raw.output = Some(next_val(&mut it, "--output")?),
             "-t" | "--duration" => raw.duration = Some(next_val(&mut it, "--duration")?.parse().context("--duration")?),
@@ -274,6 +280,13 @@ fn resolve_args(argv: Vec<String>) -> Result<Args> {
         ip.parse::<IpAddr>()
             .with_context(|| format!("invalid --onvif-ip {}", ip))?;
     }
+    let stale_timeout = raw
+        .stale_timeout
+        .or(cfg.stale_timeout)
+        .unwrap_or(DEFAULT_STALE_TIMEOUT);
+    if stale_timeout != 0 && stale_timeout < 5 {
+        bail!("--stale-timeout must be 0 (disabled) or at least 5 seconds");
+    }
     let did = raw.did.or(cfg.did).unwrap_or_default();
     let output = raw.output.unwrap_or_else(|| DEFAULT_DUMP_OUTPUT.to_string());
     let duration = raw.duration.unwrap_or(0);
@@ -289,6 +302,7 @@ fn resolve_args(argv: Vec<String>) -> Result<Args> {
         http_port,
         onvif_port,
         onvif_ip,
+        stale_timeout,
         did,
         output,
         duration,
@@ -1309,6 +1323,31 @@ fn handle_cmd(data: &[u8], hub: &Arc<Hub>, pending: &Arc<PendingResponses>) {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
+pub(crate) struct SharedSession {
+    inner: Mutex<Option<Arc<Session>>>,
+}
+
+impl SharedSession {
+    fn new(session: Arc<Session>) -> Self {
+        Self {
+            inner: Mutex::new(Some(session)),
+        }
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<Session>> {
+        self.inner.lock().unwrap().clone()
+    }
+
+    fn set(&self, session: Arc<Session>) {
+        *self.inner.lock().unwrap() = Some(session);
+    }
+
+    fn clear(&self) {
+        *self.inner.lock().unwrap() = None;
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct PendingResponses {
     waiters: Mutex<HashMap<u32, Vec<(u64, oneshot::Sender<Vec<u8>>)>>>,
     next_id: AtomicU64,
@@ -1335,6 +1374,10 @@ impl PendingResponses {
                 g.remove(&resp_cmd);
             }
         }
+    }
+
+    fn clear(&self) {
+        self.waiters.lock().unwrap().clear();
     }
 
     fn resolve(&self, cmd: u32, payload: Vec<u8>) {
@@ -2362,7 +2405,7 @@ async fn dispatch_http(
 
 async fn handle_http(
     mut stream: tokio::net::TcpStream,
-    session: Arc<Session>,
+    shared: Arc<SharedSession>,
     hub: Arc<Hub>,
     did: String,
     pending: Arc<PendingResponses>,
@@ -2405,6 +2448,15 @@ async fn handle_http(
     }
     let end = (header_end + content_len).min(raw.len());
     let body = &raw[header_end..end];
+    let Some(session) = shared.current() else {
+        let resp = http_response(
+            "503 Service Unavailable",
+            &serde_json::json!({ "ok": false, "error": "camera session disconnected; reconnecting" }).to_string(),
+        );
+        stream.write_all(&resp).await?;
+        stream.flush().await?;
+        return Ok(());
+    };
     let (status, resp_body) = dispatch_http(&method, target, body, &session, &hub, &did, &pending).await;
     let resp = http_response(status, &resp_body);
     stream.write_all(&resp).await?;
@@ -2414,7 +2466,7 @@ async fn handle_http(
 
 async fn start_http_api(
     port: u16,
-    session: Arc<Session>,
+    shared: Arc<SharedSession>,
     hub: Arc<Hub>,
     did: String,
     pending: Arc<PendingResponses>,
@@ -2425,12 +2477,12 @@ async fn start_http_api(
     info(format!("HTTP API server at http://0.0.0.0:{}/api/status", port));
     loop {
         let (stream, _) = listener.accept().await?;
-        let session = session.clone();
+        let shared = shared.clone();
         let hub = hub.clone();
         let did = did.clone();
         let pending = pending.clone();
         tokio::spawn(async move {
-            let _ = handle_http(stream, session, hub, did, pending).await;
+            let _ = handle_http(stream, shared, hub, did, pending).await;
         });
     }
 }
@@ -2543,7 +2595,8 @@ async fn connect_ppcs(args: &Args) -> Result<(Arc<Session>, IpAddr, String)> {
 }
 
 async fn run_rtsp(args: Args) -> Result<()> {
-    let (session, _camera_ip, local_ip) = connect_ppcs(&args).await?;
+    let (initial_session, _camera_ip, local_ip) = connect_ppcs(&args).await?;
+    let shared = Arc::new(SharedSession::new(initial_session.clone()));
     let hub = Arc::new(Hub::new(args.audio));
     start_rtsp_server(
         hub.clone(),
@@ -2556,12 +2609,12 @@ async fn run_rtsp(args: Args) -> Result<()> {
     let pending = Arc::new(PendingResponses::default());
     if args.http_port > 0 {
         let http_port = args.http_port;
-        let http_session = session.clone();
+        let http_shared = shared.clone();
         let http_hub = hub.clone();
         let http_did = args.did.clone();
         let http_pending = pending.clone();
         tokio::spawn(async move {
-            if let Err(e) = start_http_api(http_port, http_session, http_hub, http_did, http_pending).await {
+            if let Err(e) = start_http_api(http_port, http_shared, http_hub, http_did, http_pending).await {
                 eprintln!("[v360] HTTP server error: {:#}", e);
             }
         });
@@ -2579,12 +2632,12 @@ async fn run_rtsp(args: Args) -> Result<()> {
             audio: args.audio,
             did: args.did.clone(),
         };
-        let onvif_session = session.clone();
+        let onvif_shared = shared.clone();
         let onvif_hub = hub.clone();
         let onvif_pending = pending.clone();
         tokio::spawn(async move {
             if let Err(e) = onvif::start_onvif_server(
-                onvif_session,
+                onvif_shared,
                 onvif_hub,
                 onvif_pending,
                 onvif_cfg,
@@ -2597,39 +2650,89 @@ async fn run_rtsp(args: Args) -> Result<()> {
     }
     info("streaming. Press Ctrl+C to stop.");
 
-    let mut video_buf: Vec<u8> = Vec::new();
-    let mut last_data = Instant::now();
-    let mut warned_h265 = false;
+    let mut session = initial_session;
+    let mut reconnect_backoff = Duration::from_secs(1);
+    let stale_after = Duration::from_secs(args.stale_timeout);
     loop {
-        match tokio::time::timeout(Duration::from_secs(5), session.recv_data()).await {
-            Ok(Ok((channel, data))) => {
-                last_data = Instant::now();
-                match channel {
-                    CH_CMD => handle_cmd(&data, &hub, &pending),
-                    CH_VIDEO => feed_live(&data, &mut video_buf, &hub, &mut warned_h265),
-                    CH_AUDIO => {
-                        if args.verbose {
-                            info(format!("channel 3 data: {} bytes", data.len()));
+        let mut video_buf: Vec<u8> = Vec::new();
+        let mut last_data = Instant::now();
+        let mut last_live_resend = Instant::now();
+        let mut warned_h265 = false;
+        let reason: String = loop {
+            match tokio::time::timeout(Duration::from_secs(5), session.recv_data()).await {
+                Ok(Ok((channel, data))) => {
+                    last_data = Instant::now();
+                    last_live_resend = Instant::now();
+                    match channel {
+                        CH_CMD => handle_cmd(&data, &hub, &pending),
+                        CH_VIDEO => feed_live(&data, &mut video_buf, &hub, &mut warned_h265),
+                        CH_AUDIO => {
+                            if args.verbose {
+                                info(format!("channel 3 data: {} bytes", data.len()));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                Ok(Err(e)) => break format!("PPCS session ended: {}", e),
+                Err(_) => {
+                    let silent = last_data.elapsed();
+                    if args.stale_timeout > 0 && silent >= stale_after {
+                        break format!(
+                            "no camera data for {}s; reconnecting PPCS session",
+                            silent.as_secs()
+                        );
+                    }
+                    if last_live_resend.elapsed() >= Duration::from_secs(5) {
+                        info(format!(
+                            "no camera data for {}s; resending live start",
+                            silent.as_secs()
+                        ));
+                        if let Err(e) = session.start_live(args.resolution).await {
+                            break format!(
+                                "resend live start failed: {}; reconnecting PPCS session",
+                                e
+                            );
+                        }
+                        last_live_resend = Instant::now();
+                    }
                 }
             }
-            Ok(Err(e)) => {
-                info(format!("PPCS session ended: {}", e));
-                break;
-            }
-            Err(_) => {
-                if last_data.elapsed() > Duration::from_secs(5) {
-                    info("no camera data for 5s; resending live start");
-                    session.start_live(args.resolution).await?;
-                    last_data = Instant::now();
+        };
+
+        info(format!("{}; closing old PPCS session", reason));
+        shared.clear();
+        pending.clear();
+        let _ = session.close().await;
+        drop(session);
+
+        loop {
+            match connect_ppcs(&args).await {
+                Ok((new_session, _camera_ip, new_local_ip)) => {
+                    if new_local_ip != local_ip {
+                        info(format!(
+                            "local IP changed from {} to {} during reconnect",
+                            local_ip, new_local_ip
+                        ));
+                    }
+                    shared.set(new_session.clone());
+                    session = new_session;
+                    reconnect_backoff = Duration::from_secs(1);
+                    info("PPCS reconnect succeeded; stream resumed");
+                    break;
+                }
+                Err(e) => {
+                    info(format!(
+                        "PPCS reconnect failed: {}; retrying in {}s",
+                        e,
+                        reconnect_backoff.as_secs()
+                    ));
+                    tokio::time::sleep(reconnect_backoff).await;
+                    reconnect_backoff = (reconnect_backoff * 2).min(Duration::from_secs(10));
                 }
             }
         }
     }
-    let _ = session.close().await;
-    Ok(())
 }
 
 async fn run_dump(args: Args) -> Result<()> {

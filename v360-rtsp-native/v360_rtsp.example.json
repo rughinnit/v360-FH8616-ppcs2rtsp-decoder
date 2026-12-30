@@ -9,5 +9,6 @@
   "path": "/v360",
   "http_port": 8080,
   "onvif_port": 8000,
+  "stale_timeout": 20,
   "audio": true
 }

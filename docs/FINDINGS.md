@@ -420,6 +420,41 @@ WS-Discovery, translating to PPCS commands:
   degrees, best effort) are translated to the PPCS PTZ commands. The test unit's
   motor is disconnected, so physical motion is unverified.
 
+## Session health and camera WAN dependency (field observation)
+
+On 2026-12-30/31 UTC on host `t210-antix` (`192.168.1.100`), the decoder ran
+v0.2.0 with the camera at `192.168.1.102`:
+
+- History in `/var/log/v360-rtsp/current` shows normal starts and streams.
+- At `17:21:09 UTC` (00:21:09 WIB) the camera stopped sending media. The old
+  loop logged `no camera data for 5s; resending live start` every 5 seconds for
+  about 90 minutes but stayed on the same stale PPCS session.
+- LightNVR recording for `v360` stopped at `17:22:04 UTC` and resumed at
+  `18:52:03 UTC`, a 5,399-second gap. The record watchdog restarted LightNVR
+  repeatedly but did not restart the decoder.
+- At `18:51:37-44 UTC` the host NIC logged `r8169 ... eth0: Link is Down/Up`.
+  The decoder's next send failed with `Network is unreachable`; runit restarted
+  it at `18:51:52 UTC`, it established a fresh PPCS session and video returned
+  immediately.
+- Additional test by the owner on an isolated router: the camera works on the
+  LAN with no internet for a while, then stops responding to PPCS; feeding
+  internet to the router (WISP) makes the camera respond again immediately.
+  Disconnecting the WISP reproduces the failure. The decoder itself only needs
+  LAN UDP `32108`; the observed dependency is in the camera firmware.
+
+Code fix in `v360-rtsp-native` (v0.2.1): after `--stale-timeout` seconds
+(default 20) without camera data, the main loop closes the stale session and
+reconnects in-process with backoff (1, 2, 4, 8, 10 seconds), while RTSP, HTTP,
+ONVIF, and WS-Discovery listeners stay bound. HTTP/ONVIF share a swappable
+`SharedSession` handle, so they return 503/SOAP faults while disconnected and
+use the new session as soon as it is established.
+
+Verified with a synthetic PPCS handshake responder: after a 5-second stale
+timeout the decoder retried while the responder was blocked, logged
+`PPCS reconnect failed ... retrying in 1s`/`2s`, then reconnected when the
+responder returned (`PPCS reconnect succeeded; stream resumed`); HTTP
+`/api/light` reached the new session through the shared handle.
+
 ## Windows-specific finding
 
 On Windows, a PPCS UDP socket bound to `0.0.0.0:0` did not receive the camera's
@@ -473,6 +508,10 @@ broadcast address, made the handshake work reliably. This change is in
   - RTSP/TCP and RTSP/UDP decoded with ffmpeg.
   - `dump` wrote 25 decoded 1280x720 frames (1,623,475 bytes).
   - QR decoder recovered a generated AES-128-ECB payload.
+  - Stale-session reconnect: with `--stale-timeout 5`, after the responder
+    stopped answering the decoder closed the session, retried at 1s/2s while
+    blocked, and reconnected when the responder returned; HTTP `/api/light`
+    reached the new shared session.
 - The native process used about 4.7 MB working set on Windows with the synthetic
   720p stream.
 

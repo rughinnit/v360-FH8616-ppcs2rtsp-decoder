@@ -47,6 +47,8 @@ The upstream project has two crates: `ppcs` (protocol) and `ppcs-proxy`
   - Full V360 Pro 7.3.0 light feature map and PPCS controls: double-light
     modes, timed white-light schedule, road-lamp highlight/lowlight/schedule,
     pet LED, LED state, and warning LED.
+  - Stale PPCS session detection with in-process reconnect and backoff
+    (`--stale-timeout`, default 20 seconds).
   - `dump` subcommand for raw H.264 output with optional duration limit.
   - `password` subcommand for V360 Pro QR share-code decoding.
   - Upstream-style CLI aliases and subcommands plus JSON config support.
@@ -285,6 +287,7 @@ Native options:
 | `--http-port` | `8080` | HTTP API port (`0` disables) |
 | `--onvif-port` | `8000` | ONVIF HTTP and WS-Discovery port (`0` disables) |
 | `--onvif-ip` | detected LAN IP | Advertised ONVIF/WS-Discovery IP |
+| `--stale-timeout` | `20` | Reconnect after this many seconds with no camera data (`0` disables; minimum non-zero `5`) |
 | `-o`, `--output` | `output.h264` | Dump output file |
 | `-t`, `--duration` | `0` | Dump duration in seconds (`0` = unlimited) |
 | `--no-audio` | off | Serve video only (no G.711A track) |
@@ -313,6 +316,7 @@ Config example (`v360_rtsp.json`):
   "path": "/v360",
   "http_port": 8080,
   "onvif_port": 8000,
+  "stale_timeout": 20,
   "audio": true
 }
 ```
@@ -333,6 +337,31 @@ Network notes:
   for RTSP and keep the HTTP/ONVIF API on a trusted LAN.
 - A new RTSP client starts on the next IDR keyframe; the camera GOP is about
   3 seconds.
+
+## Session health and reconnect
+
+The native server watches media activity independently of RTSP clients:
+
+- After 5 seconds without camera data it resends `IOCTRL_LIVE_START` once per
+  5-second interval.
+- After `--stale-timeout` seconds without any data (default `20`), it closes the
+  stale PPCS session, marks the shared session disconnected, and retries the
+  LAN-direct handshake in the background with 1, 2, 4, 8, then 10 second
+  backoff.
+- RTSP, HTTP, ONVIF, and WS-Discovery listeners stay bound during reconnect.
+  While disconnected, HTTP control routes return `503` and ONVIF returns a SOAP
+  fault; when a new session is established, HTTP/ONVIF use it immediately and
+  RTSP frames resume on the same listeners.
+- An initial connection failure still exits the process with a fatal log, so
+  run the binary under a supervisor (systemd, runit, Docker restart policy) for
+  startup retries. Reconnects after startup are handled in-process.
+
+Field finding (2026-12-31): the V360 camera continues working on the LAN for a
+while after its router loses internet, then stops responding on PPCS until
+internet is restored. This appears to be camera firmware behavior; the decoder
+itself uses only LAN UDP `32108` and needs no internet. With the reconnect loop,
+the decoder keeps retrying and resumes within about 10 seconds of the camera
+responding again instead of staying stuck on a stale session indefinitely.
 
 ## ONVIF server (native server)
 
@@ -690,6 +719,14 @@ Tested on Windows with Rust 1.101.0 (`x86_64-pc-windows-msvc`):
   - QR password decoder: recovered DID and password from a generated
     AES-128-ECB QR payload.
   - HTTP API invalid-direction (400) and unknown-route (404) cases matched.
+- Stale-session reconnect test with a synthetic PPCS handshake responder:
+  - Server connected, then the responder was switched to drop packets for
+    12 seconds; after the 5-second `--stale-timeout`, the decoder logged
+    `no camera data for 5s; reconnecting PPCS session; closing old PPCS
+    session`, then `PPCS reconnect failed ... retrying in 1s` / `2s`.
+  - After the responder returned, the decoder reconnected and logged
+    `PPCS reconnect succeeded; stream resumed`; HTTP `/api/light` reached the
+    new session through the shared session handle.
 - The live dump test was not repeated while the running RTSP instance held the
   camera's single LAN PPCS connection; the dump path was verified with the
   synthetic responder.
@@ -713,6 +750,10 @@ The example config uses placeholder values only.
   `v360` Imaging extension (or `WhiteLightSchedule|On/Off` auxiliary commands)
   when the camera supports it. ONVIF startup is delayed up to 3 seconds by
   unsupported capability probes.
+- The camera firmware can stop answering PPCS after prolonged WAN/internet
+  loss even though the LAN link is up; the decoder cannot restore the stream
+  until the camera answers again, but now retries every few seconds and resumes
+  automatically when the camera returns.
 - ONVIF has no authentication, events, analytics, snapshot URI, presets, or zoom.
   `AbsoluteMove` uses a best-effort normalized-to-degrees mapping; PTZ physical
   motion was not observable on the test unit.

@@ -1,6 +1,6 @@
 [package]
 name = "v360-rtsp-native"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "PC-only LAN PPCS to RTSP/ONVIF bridge for V360 Pro / CloudBirds cameras, without GStreamer"
 
