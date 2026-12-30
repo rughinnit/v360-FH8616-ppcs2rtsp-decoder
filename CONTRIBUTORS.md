@@ -12,9 +12,9 @@
 
 - **rughinnit** ([@rughinnit](https://github.com/rughinnit)) - fork maintainer.
   Native Rust `v360-rtsp-native` server (no GStreamer), RTSP/RTP over TCP and UDP,
-  G.711A audio, HTTP status/PTZ/video-mode API, raw H.264 dump, QR password
-  decoder, Windows LAN interface binding fix in `ppcs`, protocol findings, and
-  live/synthetic verification.
+  G.711A audio, HTTP status/PTZ/video-mode API, LED/IR/white-light control API,
+  raw H.264 dump, QR password decoder, Windows LAN interface binding fix in
+  `ppcs`, protocol findings, and live/synthetic verification.
 
 ## Prior work and protocol references
 

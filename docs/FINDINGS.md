@@ -162,6 +162,80 @@ seconds; G.711A 8 kHz audio in 320-byte frames.
   client so audio cannot collide with video when a client requests `0-1` for both.
 - HTTP status counters count H.264 video frames from the first keyframe onward.
 
+## LED / IR / white-light commands
+
+The V360 Pro 7.3.0 APK exposes several light-related IOCTRL commands in
+`ppcs.sdk.cmd.CMD` and `ppcs.sdk.P2pSDK`.
+
+### Camera LED and warning LED
+
+- `IOCTRL_GET_LED_STATE` - request `1289` (`0x0509`), response `1290` (`0x050a`);
+  request payload is one zero byte; response payload byte 0 is `status`.
+- `IOCTRL_SET_LED_STATE` - request `1291` (`0x050b`), response `1292` (`0x050c`);
+  request payload is one byte (`0`/`1`); response payload byte 0 is `status`.
+  The app's `DeviceLedSettingFragment` calls `setLedStatus(1)` when the switch is
+  enabled and `setLedStatus(0)` when disabled.
+- `IOTYPE_USER_IPCAM_GET_WARN_LED` - request `33030` (`0x8106`), response `33031`
+  (`0x8107`); request payload is four zero bytes; response payload has
+  `openSwitch` u32 at `0..4` and `secs` u32 at `4..8`. No corresponding set
+  method was found in `P2pSDK`.
+- Test camera result: `GET /api/led`, `POST /api/led`, and `GET /api/warn-led`
+  all timed out waiting for the response command. This unit does not answer
+  those LED IOCTRLs, so LED state/warning-LED control is not usable on it.
+
+### Double-light mode (IR / color / AI / off)
+
+- `IOTYPE_USER_IPCAM_GET_DOUBLE_LIGHT_MODE` - request `33124` (`0x8164`),
+  response `33125` (`0x8165`); request payload is four zero bytes.
+  Response payload (from the APK response constructor):
+  - `mode` u32 at `0..4`
+  - `enDimLight` u8 at `4`: bit 7 = device supports dim light, bit 0 = dim light
+    is open
+  - `brightness` u8 at `5`
+  - two reserved bytes at `6..8`
+- `IOTYPE_USER_IPCAM_SET_DOUBLE_LIGHT_MODE` - request `33126` (`0x8166`),
+  response `33127` (`0x8167`); request payload is 8 bytes:
+  - `mode` i32/u32 at `0..4`
+  - `enDimLight` u8 at `4`
+  - `brightness` u8 at `5`
+  - two zero bytes at `6..8`
+  - response payload has `result` u32 at `0..4` (`0` = success)
+- Mode values recovered from `DeviceLightModeFragment`:
+  - `1` = black-and-white / IR
+  - `2` = all-color / white light
+  - `3` = AI / smart light
+  - `4` = black-and-white with dim-light option
+  - `5` = close/off
+  - `20` = smart light (new/small-device UI)
+  - `21` = white light (new/small-device UI)
+  - `22` = off (new/small-device UI)
+- Dim-light flag values used by the app: `-128` (`0x80`) when dim-light is not
+  selected, `-127` (`0x81`) when selected and supported.
+- Test camera result:
+  - initial `GET /api/light`: `mode=3` (AI smart), `en_dim_light=0`,
+    `brightness=0`, `support_dim_light=false`
+  - `POST /api/light {"mode":"ir"}` -> `result=0`; next GET `mode=1`; snapshot
+    was monochrome IR
+  - `POST /api/light {"mode":"color","brightness":1}` -> `result=0`; next GET
+    `mode=2`; snapshot had color/white-light output
+  - `POST /api/light {"mode":"off"}` -> `result=0`; next GET after ~0.9 s
+    reported `mode=3` again, so the camera reverted in the dark test environment
+  - restoring `mode=3` -> `result=0`; next GET `mode=3`; snapshot returned to
+    the original AI/IR view
+
+### Timed white-light schedule and other light commands
+
+- `IOTYPE_USER_GET_WHITE_LIGHT_EN` - request `33256` (`0x81e8`), response `33257`
+  (`0x81e9`); request is four zero bytes.
+  Response payload: 84 bytes of weekday half-hour enables, `enable` u32 at
+  `84..88`, `result` u32 at `88..92`.
+- `IOTYPE_USER_SET_WHITE_LIGHT_EN` - request `33254` (`0x81e6`), response `33255`
+  (`0x81e7`); request is 84 bytes of packed time-protection nibbles plus
+  `enable` u32 at `84..88`; response has `result` u32 at `0..4`.
+- Other APK light commands include `IOTYPE_USER_PET_LED`, `ROAD_LAMP_HIGHLIGHT`,
+  `ROAD_LAMP_LOWLIGHT`, and `ROAD_LAMP_TIME` getters/setters. These are for
+  other camera/product variants and are not exposed by `v360-rtsp-native`.
+
 ## Windows-specific finding
 
 On Windows, a PPCS UDP socket bound to `0.0.0.0:0` did not receive the camera's
@@ -181,6 +255,11 @@ broadcast address, made the handshake work reliably. This change is in
     `normal` restored it.
   - PTZ API commands returned `{"ok":true}`; physical motion could not be
     observed because the test camera's pan/tilt motor was disconnected.
+  - `GET /api/light` returned the current AI mode; `POST /api/light` switched to
+    IR (`mode=1`) and color/white light (`mode=2`) with `result=0`, confirmed by
+    the next GET and RTSP snapshots; mode `3` was restored at the end.
+  - LED state (`/api/led`) and warning-LED (`/api/warn-led`) commands timed out
+    on this camera, so those IOCTRLs are not supported by this unit.
 - Synthetic PPCS responder:
   - RTSP/TCP and RTSP/UDP decoded with ffmpeg.
   - `dump` wrote 25 decoded 1280x720 frames (1,623,475 bytes).

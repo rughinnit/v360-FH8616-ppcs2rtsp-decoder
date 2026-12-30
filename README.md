@@ -12,7 +12,8 @@
 >
 > This fork adds a standalone native Rust RTSP server that does not require
 > GStreamer, brings the upstream HTTP/PTZ/dump/password features into that native
-> binary, and includes a Windows LAN fix in the shared `ppcs` crate.
+> binary, includes LED/IR/white-light controls derived from V360 Pro 7.3.0, and
+> includes a Windows LAN fix in the shared `ppcs` crate.
 
 PPCS P2P camera proxy - converts proprietary Chinese IP camera streams to standard
 RTSP. Built by reverse-engineering the PPCS (CS2 Network) P2P protocol used by
@@ -32,7 +33,10 @@ The upstream project has two crates: `ppcs` (protocol) and `ppcs-proxy`
     serve.
   - RTSP over TCP interleaved and UDP.
   - HTTP API: `/api/status`, `/api/ptz/move`, `/api/ptz/stop`,
-    `/api/ptz/home`, `/api/ptz/goto`, `/api/video/mode`.
+    `/api/ptz/home`, `/api/ptz/goto`, `/api/video/mode`, `/api/led`,
+    `/api/light`, `/api/warn-led`.
+  - IR / color / AI / off light-mode control (double-light mode command) and
+    LED/warning-LED commands from the V360 Pro APK.
   - `dump` subcommand for raw H.264 output with optional duration limit.
   - `password` subcommand for V360 Pro QR share-code decoding.
   - Upstream-style CLI aliases and subcommands plus JSON config support.
@@ -63,7 +67,7 @@ v360-rtsp-native (binary crate, this fork)
   - IOCTRL login and live start
   - 32-byte AV frame parser (H.264 + G.711A)
   - H.264 RTP packetization + RTSP server
-  - HTTP API (status, PTZ, video mode)
+  - HTTP API (status, PTZ, video mode, LED/light modes)
   - raw dump and QR password decoder
   |
   v
@@ -311,7 +315,8 @@ Network notes:
 
 ## HTTP API (native server)
 
-Same routes and JSON shape as upstream `ppcs-proxy`:
+Same upstream `ppcs-proxy` routes and JSON shape, plus LED/light extension routes
+from `ppcs.sdk.cmd.CMD`:
 
 | Method | Path | Body / result |
 |---|---|---|
@@ -321,6 +326,11 @@ Same routes and JSON shape as upstream `ppcs-proxy`:
 | POST | `/api/ptz/home` | `{"ok":true}` |
 | POST | `/api/ptz/goto` | `{"x":100,"y":50}` |
 | POST | `/api/video/mode` | `{"mode":"flip"}` or `{"mode":"normal"}` |
+| GET | `/api/led` | camera LED state (`{"status":0/1,"on":bool}`; camera must support LED IOCTRL) |
+| POST | `/api/led` | `{"on":true}` or `{"status":1}` |
+| GET | `/api/light` | IR/white-light state: `mode`, `mode_name`, `en_dim_light`, `support_dim_light`, `dim_light_open`, `brightness` |
+| POST | `/api/light` | `{"mode":"ir"}`, `{"mode":"color"}`, `{"mode":"smart"}`, `{"mode":"off"}`, etc. |
+| GET | `/api/warn-led` | warning LED state (`open_switch`, `secs`; camera must support the IOCTRL) |
 
 PTZ directions: `up`, `down`, `left`, `right`, `left_up`, `left_down`,
 `right_up`, `right_down`. Speed is clamped to 1-8. `duration_ms > 0` auto-stops
@@ -328,6 +338,39 @@ movement after the delay under the same request, matching upstream behavior.
 
 Video modes: `normal` / `0`, and `flip` / `180` / `invert` / `3` (180-degree
 rotation).
+
+### LED / IR / white-light modes
+
+`POST /api/light` sends the camera's double-light command
+(`IOTYPE_USER_IPCAM_SET_DOUBLE_LIGHT_MODE`, `0x8166`). It accepts a numeric mode
+or one of the names below:
+
+| Mode | Name | Meaning from the V360 Pro UI |
+|---:|---|---|
+| 1 | `ir` / `black_white` | black-and-white / IR night view |
+| 2 | `color` / `all_color` / `white` | all-color / white-light mode |
+| 3 | `smart` / `ai` | AI / smart double-light mode |
+| 4 | `ir_dim` | black-and-white with dim-light option |
+| 5 | `off` / `close` | lights off (may be reverted by camera auto-light) |
+| 20 | `smart_new` | smart light (new/small-device UI) |
+| 21 | `white_new` | white light (new/small-device UI) |
+| 22 | `off_new` | off (new/small-device UI) |
+
+Optional fields:
+
+- `brightness`: 0-100, defaults to current camera brightness (or 100 if current is 0)
+- `en_dim_light`: raw byte 0-255; bit 7 advertises dim-light support and bit 0
+  controls dim-light open, as decoded from the APK
+- `dim_light`: boolean convenience when the camera reports dim-light support
+
+`GET /api/light` returns the state read from the camera. The camera's setters
+reply with `result` (0 = success); the endpoint also returns `mode` and
+`mode_name`.
+
+`/api/led` uses `IOCTRL_GET_LED_STATE` (`0x0509`) and
+`IOCTRL_SET_LED_STATE` (`0x050b`); `/api/warn-led` uses
+`IOTYPE_USER_IPCAM_GET_WARN_LED` (`0x8106`). Firmware may ignore these commands;
+a timeout returns HTTP 502.
 
 Example status:
 
@@ -436,6 +479,8 @@ Additional findings from this fork are documented in
 Tested on Windows with Rust 1.101.0 (`x86_64-pc-windows-msvc`):
 
 - Build: `cargo build --release -p v360-rtsp-native` succeeds.
+- Unit tests: `cargo test -p v360-rtsp-native` passes 3 tests for light-state
+  parsing, light-mode names, and cancelled response-waiter cleanup.
 - Live test against an FH8616-family / V360 Pro camera:
   - RTSP/TCP: ffmpeg exit 0, H.264 Main 1280x720 at 15 fps, PCMA 8000 Hz mono,
     30 frames over a 2-second run.
@@ -447,6 +492,21 @@ Tested on Windows with Rust 1.101.0 (`x86_64-pc-windows-msvc`):
   - `POST /api/ptz/move`, `/api/ptz/stop`, `/api/ptz/home`, `/api/ptz/goto`:
     all return `{"ok":true}`. Physical PTZ motion was not observable on the test
     unit because its pan/tilt motor was disconnected.
+  - `GET /api/light`: returned current state `mode=3` (`ai_smart_light`),
+    `en_dim_light=0`, `brightness=0`, `support_dim_light=false`.
+  - `POST /api/light` with `mode=1` (`ir`) returned `result=0`; the next GET
+    reported `mode=1` and the RTSP snapshot was monochrome IR.
+  - `POST /api/light` with `mode=2` (`color`) and `brightness=1` returned
+    `result=0`; the next GET reported `mode=2` and the snapshot switched to
+    color/white-light output.
+  - `POST /api/light` with `mode=5` (`off`) returned `result=0`, but the next GET
+    after 0.9 seconds reported `mode=3` (the camera reverted in the dark test
+    environment).
+  - Restoring `mode=3` returned `result=0`; the snapshot returned to the original
+    AI/IR view.
+  - `GET`/`POST /api/led` and `GET /api/warn-led` timed out waiting for responses
+    from this camera, so LED state and warning-LED control are not supported by
+    this unit.
 - Synthetic PPCS responder replaying a captured camera keyframe:
   - RTSP/TCP and RTSP/UDP: ffmpeg decoded 26-29 frames over a 2-second run,
     H.264 Main 1280x720 plus PCMA 8000 Hz audio.
@@ -468,6 +528,10 @@ The example config uses placeholder values only.
 - One camera per process; one LAN PPCS connection per camera.
 - PTZ requires a working pan/tilt motor; commands still return success on the
   command channel when the motor is disconnected.
+- LED/warning-LED commands depend on camera firmware; on the test unit the LED
+  and warning-LED IOCTRLs timed out, while double-light IR/color/AI modes worked.
+- The APK's timed white-light schedule (`GET/SET_WHITE_LIGHT_EN`, `0x81e8`/
+  `0x81e6`) and road-lamp/pet-LED commands are not exposed by the native server.
 - No RTSP authentication or TLS and no authentication on the HTTP API. Keep both
   on a trusted LAN or bind RTSP to localhost.
 - No playback, SD-card access, or talk/audio-to-camera in the native crate; use
