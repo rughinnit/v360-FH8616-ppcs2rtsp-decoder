@@ -356,12 +356,24 @@ The native server watches media activity independently of RTSP clients:
   run the binary under a supervisor (systemd, runit, Docker restart policy) for
   startup retries. Reconnects after startup are handled in-process.
 
-Field finding (2026-12-31): the V360 camera continues working on the LAN for a
-while after its router loses internet, then stops responding on PPCS until
-internet is restored. This appears to be camera firmware behavior; the decoder
-itself uses only LAN UDP `32108` and needs no internet. With the reconnect loop,
-the decoder keeps retrying and resumes within about 10 seconds of the camera
-responding again instead of staying stuck on a stale session indefinitely.
+Field observations (2026-12-31, host `t210-antix`, WIB times):
+
+- The 00:21-01:51 outage on v0.2.0 happened before the WAN/WISP was
+  disconnected (that happened around 01:00-02:00). The camera stopped sending
+  media and the old loop stayed on the stale session for 90 minutes; an eth0
+  link flap at 01:51 restarted the decoder and recovered it. Not a WAN outage.
+- v0.2.1 was deployed at 02:11 while WAN was still disconnected (WISP was
+  reconnected around 09:00-10:00). It reconnected automatically at 07:14,
+  08:15, 08:45, and 09:15 while WAN was still down, confirming the decoder and
+  fresh LAN PPCS handshakes work without internet. Camera media still had short
+  stalls, but the new loop recovered each one.
+- The 10:02-10:23 outage happened after WAN returned, following another eth0
+  link flap. DHCP/IP addresses swapped between the V360 and v380 cameras: the
+  V360 MAC `8c:bd:37:8a:9b:89` moved from `.102` to `.103`, and `.102` became
+  the v380 (`38:2a:8c:3f:ab:cb`). The config still pointed at `.102`, so the
+  decoder kept handshaking the wrong camera. Updating `camera_ip` to `.103`
+  restored the stream at 10:23:34. Use static DHCP reservations or static IPs
+  to prevent this.
 
 ## ONVIF server (native server)
 
@@ -750,10 +762,10 @@ The example config uses placeholder values only.
   `v360` Imaging extension (or `WhiteLightSchedule|On/Off` auxiliary commands)
   when the camera supports it. ONVIF startup is delayed up to 3 seconds by
   unsupported capability probes.
-- The camera firmware can stop answering PPCS after prolonged WAN/internet
-  loss even though the LAN link is up; the decoder cannot restore the stream
-  until the camera answers again, but now retries every few seconds and resumes
-  automatically when the camera returns.
+- Camera media sessions can stall independently of the PC; v0.2.1 reconnects
+  automatically. IP address swaps between cameras (DHCP changes after router/WAN
+  events) require static reservations or static camera IPs, because the decoder
+  targets the configured `camera_ip`.
 - ONVIF has no authentication, events, analytics, snapshot URI, presets, or zoom.
   `AbsoluteMove` uses a best-effort normalized-to-degrees mapping; PTZ physical
   motion was not observable on the test unit.

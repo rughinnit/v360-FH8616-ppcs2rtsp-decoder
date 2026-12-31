@@ -420,27 +420,50 @@ WS-Discovery, translating to PPCS commands:
   degrees, best effort) are translated to the PPCS PTZ commands. The test unit's
   motor is disconnected, so physical motion is unverified.
 
-## Session health and camera WAN dependency (field observation)
+## Session health and disconnect root causes (field observations)
 
-On 2026-12-30/31 UTC on host `t210-antix` (`192.168.1.100`), the decoder ran
-v0.2.0 with the camera at `192.168.1.102`:
+On 2026-12-30/31 WIB on host `t210-antix` (`192.168.1.100`), three distinct
+events were observed:
 
-- History in `/var/log/v360-rtsp/current` shows normal starts and streams.
-- At `17:21:09 UTC` (00:21:09 WIB) the camera stopped sending media. The old
-  loop logged `no camera data for 5s; resending live start` every 5 seconds for
-  about 90 minutes but stayed on the same stale PPCS session.
-- LightNVR recording for `v360` stopped at `17:22:04 UTC` and resumed at
-  `18:52:03 UTC`, a 5,399-second gap. The record watchdog restarted LightNVR
-  repeatedly but did not restart the decoder.
-- At `18:51:37-44 UTC` the host NIC logged `r8169 ... eth0: Link is Down/Up`.
+### 1. 00:21-01:51 WIB outage on v0.2.0
+
+- `/var/log/v360-rtsp/current` shows normal starts and streams. At `17:21:09 UTC`
+  (00:21:09 WIB), the camera stopped sending media. The old loop logged
+  `no camera data for 5s; resending live start` every 5 seconds for about 90
+  minutes but stayed on the same stale PPCS session.
+- LightNVR recording for `v360` stopped at `00:22:04` and resumed at `01:52:03`
+  WIB, a 5,399-second gap. The record watchdog restarted LightNVR repeatedly but
+  did not restart the decoder.
+- At `01:51:37-44 WIB` the host NIC logged `r8169 ... eth0: Link is Down/Up`.
   The decoder's next send failed with `Network is unreachable`; runit restarted
-  it at `18:51:52 UTC`, it established a fresh PPCS session and video returned
-  immediately.
-- Additional test by the owner on an isolated router: the camera works on the
-  LAN with no internet for a while, then stops responding to PPCS; feeding
-  internet to the router (WISP) makes the camera respond again immediately.
-  Disconnecting the WISP reproduces the failure. The decoder itself only needs
-  LAN UDP `32108`; the observed dependency is in the camera firmware.
+  it at `01:51:52 WIB`, and the fresh PPCS session restored video immediately.
+- The WAN was not disconnected yet at this time (WAN disconnect happened around
+  01:00-02:00), so this outage was the old decoder's stale-session bug, not WAN.
+
+### 2. v0.2.1 reconnects during the WAN-off period
+
+- v0.2.1 was deployed at `02:11 WIB`; WAN/WISP was disconnected around
+  `01:00-02:00` and reconnected around `09:00-10:00`.
+- While WAN was still down, v0.2.1 automatically reconnected at `07:14:37`,
+  `08:15:11`, `08:45:09`, and `09:15:45 WIB` after camera media stalls, using
+  fresh LAN PPCS handshakes with no internet.
+- This confirms the decoder itself works without internet and the camera
+  accepts fresh PPCS sessions while WAN is down, though camera media can still
+  stall occasionally.
+
+### 3. 10:02-10:23 WIB outage: IP swap
+
+- Another eth0 link flap happened at `10:02:47-10:02:54 WIB`; after WAN was
+  back, DHCP/IP addresses had swapped between the V360 and v380 cameras.
+- ARP/MAC evidence: the V360 MAC `8c:bd:37:8a:9b:89` was on `.102` before the
+  flap and was on `.103` afterward; `.102` now has MAC `38:2a:8c:3f:ab:cb`
+  (the v380).
+- The v360 decoder config still targeted `.102`, so every reconnect attempt
+  reached the wrong device and got `No PunchPkt response from camera`, even
+  though ping and the phone app (using the camera's current address/cloud
+  record) worked.
+- After changing `camera_ip` to `192.168.1.103` at `10:23:33 WIB`, the decoder
+  connected at `10:23:34 WIB` and streamed normally.
 
 Code fix in `v360-rtsp-native` (v0.2.1): after `--stale-timeout` seconds
 (default 20) without camera data, the main loop closes the stale session and
@@ -448,6 +471,11 @@ reconnects in-process with backoff (1, 2, 4, 8, 10 seconds), while RTSP, HTTP,
 ONVIF, and WS-Discovery listeners stay bound. HTTP/ONVIF share a swappable
 `SharedSession` handle, so they return 503/SOAP faults while disconnected and
 use the new session as soon as it is established.
+
+The host `record-watchdog` script was also updated to monitor WAN internet
+reachability (ping `1.1.1.1` every 60 seconds), log UP/DOWN transitions with
+outage duration to `/var/log/record-watchdog.log`, and include `internet=...`
+in LightNVR restart messages.
 
 Verified with a synthetic PPCS handshake responder: after a 5-second stale
 timeout the decoder retried while the responder was blocked, logged
